@@ -179,6 +179,35 @@ class DailyMissionRunner(
 
         // Jeda setelah Confirm wing: animasi terbang + loading map.
         private const val D_TRANSPORT = 4000L
+
+        // Tunggu loading sesudah Butterfly Wing, dihitung sejak Confirm. Loading pindah map di
+        // MuMu terukur 11-29 detik (2026-12-13), jadi D_TRANSPORT saja jauh dari cukup: ikon
+        // Carnival dicari saat layar masih loading, gagal, lalu papan misi tidak pernah terbuka
+        // karena dari luar kota papannya memang tidak terbuka sendiri (keterangan user).
+        private const val TRANSPORT_START_MAX_MS = 15_000L
+        private const val TRANSPORT_LOAD_MAX_MS = 45_000L
+        private const val TRANSPORT_HUD_STREAK = 2
+        private const val TRANSPORT_POLL_MS = 1000L
+
+        internal enum class TransportWait { WAIT, READY, GIVE_UP }
+
+        /**
+         * Sudah mendarat atau belum?
+         *
+         * HUD terlihat saja BUKAN bukti: sesudah Confirm, HUD map lama masih tampil beberapa saat
+         * sebelum loading mulai. Jadi loading harus sempat terlihat dulu, baru HUD dipercaya.
+         * Dua frame berturut-turut supaya satu salah baca di tengah loading tidak lolos.
+         *
+         * GIVE_UP bukan kegagalan misi: pemanggil tetap lanjut ke percobaan Go Now seperti biasa.
+         */
+        internal fun decideTransportWait(sawLoading: Boolean, hudStreak: Int, sinceConfirmMs: Long): TransportWait =
+            when {
+                sawLoading && hudStreak >= TRANSPORT_HUD_STREAK -> TransportWait.READY
+                !sawLoading && sinceConfirmMs >= TRANSPORT_START_MAX_MS -> TransportWait.GIVE_UP
+                sinceConfirmMs >= TRANSPORT_LOAD_MAX_MS -> TransportWait.GIVE_UP
+                else -> TransportWait.WAIT
+            }
+
         private const val TEMPLATE_RETRY_MS = 1500L
         // Sesudah wing, UI butuh waktu tak tentu untuk kembali; 8x1.5s = sampai ~12 detik.
         private const val NAV_TRIES_AFTER_TRANSPORT = 8
@@ -1948,9 +1977,41 @@ class DailyMissionRunner(
         if (tapWing(WingKind.BUTTERFLY)) {
             hud("terbang ke papan misi")
             delay(D_TRANSPORT)
+            waitTransportLoading()
             return GoNowResult.FLEW_BUTTERFLY
         }
         return GoNowResult.IN_TOWN
+    }
+
+    /**
+     * Tunggu map baru selesai dimuat sesudah Butterfly Wing (lihat [decideTransportWait]).
+     * Hanya memotret layar, TIDAK men-tap apa pun: tap saat loading bisa mendarat di HUD yang
+     * baru muncul. Dipanggil sesudah delay(D_TRANSPORT), jadi waktu itu ikut dihitung.
+     */
+    private suspend fun waitTransportLoading() {
+        val start = System.currentTimeMillis() - D_TRANSPORT
+        var sawLoading = false
+        var hudStreak = 0
+        hud("⏳ tunggu loading map")
+        while (true) {
+            val shot = captureRetry()
+            if (shot != null) {
+                val hudVisible = try { UiScreenGraph.hasHudHpBar(shot) } finally { shot.recycle() }
+                if (hudVisible) hudStreak++ else { sawLoading = true; hudStreak = 0 }
+            }
+            val elapsed = System.currentTimeMillis() - start
+            when (decideTransportWait(sawLoading, hudStreak, elapsed)) {
+                TransportWait.READY -> {
+                    Log.d(TAG, "loading sesudah Butterfly Wing selesai (${elapsed}ms sejak Confirm)")
+                    return
+                }
+                TransportWait.GIVE_UP -> {
+                    Log.w(TAG, "tunggu loading berhenti di ${elapsed}ms (loading terlihat=$sawLoading) -> tetap coba Go Now")
+                    return
+                }
+                TransportWait.WAIT -> delay(TRANSPORT_POLL_MS)
+            }
+        }
     }
 
     /** Cek cepat 1 frame: apakah papan Bounty Quest sudah terbuka atau karakter sedang pathfinding? */

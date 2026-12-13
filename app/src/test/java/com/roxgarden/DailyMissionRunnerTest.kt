@@ -1,6 +1,7 @@
 package com.roxgarden
 
 import com.roxgarden.DailyMissionRunner.Companion.NudgeDecision
+import com.roxgarden.DailyMissionRunner.Companion.TransportWait
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -112,5 +113,45 @@ class DailyMissionRunnerTest {
         assertFalse(DailyMissionRunner.isInteractActionLabel("collectionachievem"))
         assertFalse(DailyMissionRunner.isInteractActionLabel("packcollection"))
         assertFalse(DailyMissionRunner.isInteractActionLabel("companion"))
+    }
+
+    /** Putar ulang rangkaian frame (true = bar HP terlihat), satu frame per detik mulai detik ke-4. */
+    private fun replayTransport(frames: List<Boolean>): Pair<TransportWait, Int> {
+        var sawLoading = false
+        var streak = 0
+        frames.forEachIndexed { i, hudVisible ->
+            if (hudVisible) streak++ else { sawLoading = true; streak = 0 }
+            val d = DailyMissionRunner.decideTransportWait(sawLoading, streak, 4000L + i * 1000L)
+            if (d != TransportWait.WAIT) return d to i
+        }
+        return TransportWait.WAIT to frames.size
+    }
+
+    @Test
+    fun transportWaitIgnoresOldMapHudBeforeLoadingStarts() {
+        // HUD map lama masih tampil 3 detik, loading 13 detik, baru HUD map baru.
+        val frames = List(3) { true } + List(13) { false } + List(5) { true }
+        assertEquals(TransportWait.READY to 17, replayTransport(frames))
+    }
+
+    @Test
+    fun transportWaitNeedsStableHud() {
+        // Satu frame HUD di tengah loading belum cukup.
+        assertEquals(TransportWait.WAIT to 6, replayTransport(listOf(false, false, true, false, false, true)))
+    }
+
+    @Test
+    fun transportWaitGivesUpInsteadOfHanging() {
+        val (neverLoaded, at) = replayTransport(List(60) { true })
+        assertEquals(TransportWait.GIVE_UP, neverLoaded)
+        assertEquals(11, at)     // 15 detik sejak Confirm
+        val (neverEnds, at2) = replayTransport(List(60) { false })
+        assertEquals(TransportWait.GIVE_UP, neverEnds)
+        assertEquals(41, at2)    // 45 detik sejak Confirm
+    }
+
+    @Test
+    fun transportWaitCoversLongestMeasuredLoading() {
+        assertEquals(TransportWait.READY, replayTransport(List(29) { false } + List(3) { true }).first)
     }
 }
