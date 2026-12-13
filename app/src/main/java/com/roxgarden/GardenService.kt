@@ -548,10 +548,27 @@ class GardenService : AccessibilityService() {
         }
     }
 
+    /**
+     * Wajib dipanggil di awal tiap receiver tes adb, sebelum ada tap.
+     *
+     * [gameDisplayRotation] bernilai ROTATION_0 sejak service tersambung dan hanya diperbarui oleh
+     * startBot(), tombol popup, dan DIAGNOSA. Broadcast tes melewati semuanya. Terjadi live
+     * 2026-12-13: sesudah pasang ulang APK dengan bot OFF, tap Life (921,475) mendarat di (844,202),
+     * tepat di ikon Frostbound, dan membuka halaman yang punya tombol beli diamond.
+     *
+     * Sengaja per broadcast, bukan di onServiceConnected: service bisa tersambung saat launcher
+     * masih portrait, sehingga rotasi yang tersimpan justru salah.
+     */
+    private fun syncDisplayForTestBroadcast() {
+        refreshGameDisplay()
+        updateRealDisplaySize()
+    }
+
     // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.DAILY_MISSION --ei max 0
     // Tambah --ez skipnav true untuk langsung ke loop misi (lewati navigasi papan) saat menyetel.
     private val dailyMissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            syncDisplayForTestBroadcast()
             val max = intent?.getIntExtra("max", 10) ?: 10
             val skipNav = intent?.getBooleanExtra("skipnav", false) ?: false
             Log.d(TAG, "DAILY MISSION dipicu manual via broadcast (max=$max skipnav=$skipNav)")
@@ -636,6 +653,7 @@ class GardenService : AccessibilityService() {
     // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.RUN_GUILD_ORDER --ei max 1
     private val guildOrderReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            syncDisplayForTestBroadcast()
             val max = intent?.getIntExtra("max", 8) ?: 8
             Log.d(TAG, "GUILD ORDER dipicu manual via broadcast (max=$max)")
             startGuildOrders(max)
@@ -1037,6 +1055,7 @@ class GardenService : AccessibilityService() {
     // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.BURN_ODIN
     private val odinTestReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            syncDisplayForTestBroadcast()
             Log.d(TAG, "ODIN BURN dipicu manual via broadcast")
             startOdinBurn()
         }
@@ -1044,6 +1063,7 @@ class GardenService : AccessibilityService() {
     // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.SCAN_WEATHER
     private val weatherTestReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            syncDisplayForTestBroadcast()
             Log.d(TAG, "WEATHER scan dipicu manual via broadcast")
             gardenPaused = true
             handler.removeCallbacks(gardenLoop)
@@ -1062,6 +1082,7 @@ class GardenService : AccessibilityService() {
     // Test navigasi: adb shell am broadcast -a com.roxgarden.NAV_BOOST [--es plant cactus] [--es city Morroc]
     private val navTestReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            syncDisplayForTestBroadcast()
             reloadPlantSelection()
             val plantId = intent?.getStringExtra("plant")
             val cityArg = intent?.getStringExtra("city")
@@ -1092,6 +1113,7 @@ class GardenService : AccessibilityService() {
     //   adb shell am broadcast -a com.roxgarden.STUCK_TEST
     private val stuckTestReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            syncDisplayForTestBroadcast()
             Log.d(TAG, "STUCK_TEST: paksa pemulihan navigasi sekarang")
             lastGardenActivityMs = System.currentTimeMillis() - GARDEN_STUCK_MS - 1000
             recoverStuckNavigation(gardenLoop)
@@ -1101,6 +1123,7 @@ class GardenService : AccessibilityService() {
     //   adb shell am broadcast -a com.roxgarden.PANEL_TEST
     private val panelTestReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            syncDisplayForTestBroadcast()
             gardenPaused = true
             handler.removeCallbacks(gardenLoop)
             scope.launch {
