@@ -7,6 +7,10 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.io.Writer
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Injeksi sentuhan langsung ke perangkat touchscreen kernel (`/dev/input/eventX`) via root shell
@@ -25,6 +29,63 @@ class RootTouchInjector {
     companion object {
         private const val TAG = "RootTouch"
         private const val END_MARKER = "__ROX_END__"
+
+        internal const val PROBE_TIMEOUT_MS = 5000L
+        internal const val TAP_TIMEOUT_MS = 4000L
+        internal const val SWIPE_TIMEOUT_MS = 6000L
+
+        private val readExecutor = Executors.newCachedThreadPool { r ->
+            Thread(r, "RootShellRead").apply { isDaemon = true }
+        }
+
+        /**
+         * Baca satu baris dari [reader] dengan batas waktu [timeoutMs].
+         * Murni JVM (tanpa android.util.Log) agar bisa dipakai ulang GardenService dan
+         * diuji unit test dengan pipe yang sengaja macet.
+         */
+        internal fun readLineWithTimeout(
+            reader: BufferedReader,
+            timeoutMs: Long,
+            onTimeout: () -> Unit = {}
+        ): String? {
+            val future = readExecutor.submit(Callable<String?> { reader.readLine() })
+            return try {
+                future.get(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                onTimeout()
+                future.cancel(true)
+                null
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        /** Baca baris hingga menemukan [marker] (atau EOF) dengan batas waktu total [timeoutMs]. */
+        internal fun readLinesUntilMarkerWithTimeout(
+            reader: BufferedReader,
+            marker: String,
+            timeoutMs: Long,
+            onTimeout: () -> Unit = {}
+        ): List<String>? {
+            val future = readExecutor.submit(Callable<List<String>> {
+                val lines = mutableListOf<String>()
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.trim() == marker) break
+                    lines.add(line)
+                }
+                lines
+            })
+            return try {
+                future.get(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                onTimeout()
+                future.cancel(true)
+                null
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 
     data class TouchDevice(
@@ -50,9 +111,11 @@ class RootTouchInjector {
     fun isReady(): Boolean = device != null
 
     private fun closeShellLocked() {
+        // Matikan proses `su` DULUAN (destroyForcibly) agar pipe segera EOF dan thread
+        // yang sedang tertahan di BufferedReader.readLine() melepas monitor sebelum close().
+        try { shell?.destroyForcibly() } catch (_: Throwable) {}
         try { shellOut?.close() } catch (_: Throwable) {}
         try { shellIn?.close() } catch (_: Throwable) {}
-        try { shell?.destroy() } catch (_: Throwable) {}
         shellOut = null
         shellIn = null
         shell = null
@@ -89,17 +152,20 @@ class RootTouchInjector {
         val out = shellOut ?: return null
         val inp = shellIn ?: return null
 
-        val lines = mutableListOf<String>()
         try {
             out.write("getevent -lp 2>/dev/null; echo $END_MARKER\n")
             out.flush()
-            while (true) {
-                val line = inp.readLine() ?: break
-                if (line.trim() == END_MARKER) break
-                lines.add(line)
-            }
         } catch (t: Throwable) {
-            Log.w(TAG, "getevent -lp gagal: ${t.message}")
+            Log.w(TAG, "getevent -lp gagal tulis: ${t.message}")
+            closeShellLocked()
+            return null
+        }
+
+        val lines = readLinesUntilMarkerWithTimeout(inp, END_MARKER, PROBE_TIMEOUT_MS) {
+            closeShellLocked()
+        }
+        if (lines == null) {
+            Log.w(TAG, "getevent -lp timeout/gagal (>${PROBE_TIMEOUT_MS}ms) — shell root ditutup")
             closeShellLocked()
             return null
         }
@@ -256,8 +322,12 @@ class RootTouchInjector {
             return try {
                 out.write(cmd.toString())
                 out.flush()
-                val ok = inp.readLine()?.trim() == "OK"
-                if (!ok) closeShellLocked()
+                val line = readLineWithTimeout(inp, TAP_TIMEOUT_MS) { closeShellLocked() }
+                val ok = line?.trim() == "OK"
+                if (!ok) {
+                    Log.w(TAG, "root tap: konfirmasi OK gagal/timeout (${TAP_TIMEOUT_MS}ms)")
+                    closeShellLocked()
+                }
                 ok
             } catch (t: Throwable) {
                 Log.w(TAG, "root tap gagal: ${t.message}")
@@ -306,8 +376,12 @@ class RootTouchInjector {
             return try {
                 out.write(cmd.toString())
                 out.flush()
-                val ok = inp.readLine()?.trim() == "OK"
-                if (!ok) closeShellLocked()
+                val line = readLineWithTimeout(inp, SWIPE_TIMEOUT_MS) { closeShellLocked() }
+                val ok = line?.trim() == "OK"
+                if (!ok) {
+                    Log.w(TAG, "root swipe: konfirmasi OK gagal/timeout (${SWIPE_TIMEOUT_MS}ms)")
+                    closeShellLocked()
+                }
                 ok
             } catch (t: Throwable) {
                 Log.w(TAG, "root swipe gagal: ${t.message}")

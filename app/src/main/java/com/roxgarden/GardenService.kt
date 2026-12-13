@@ -177,14 +177,16 @@ class GardenService : AccessibilityService() {
     // Gantinya screencap menulis ke /dev (tmpfs = RAM, bukan disk) dan shell hanya membalas satu
     // baris "OK" — tiap capture berdiri sendiri, desync mustahil.
     private val CAP_TMP = "/dev/roxgarden_cap.raw"
+    private val ROOT_CAPTURE_TIMEOUT_MS = 5000L
     private var rootShell: Process? = null
     private var rootShellOut: java.io.Writer? = null
     private var rootShellIn: java.io.BufferedReader? = null
 
     private fun closeRootShell() {
+        // Matikan proses `su` duluan agar pipe segera EOF dan readLine() lepas sebelum stream ditutup.
+        try { rootShell?.destroyForcibly() } catch (_: Throwable) {}
         try { rootShellOut?.close() } catch (_: Throwable) {}
         try { rootShellIn?.close() } catch (_: Throwable) {}
-        try { rootShell?.destroy() } catch (_: Throwable) {}
         rootShellOut = null; rootShellIn = null; rootShell = null
     }
 
@@ -223,7 +225,12 @@ class GardenService : AccessibilityService() {
             // baru dibuat (reboot / /dev bersih) — sekali lewat, app selamanya tak bisa membacanya.
             out.write("screencap -d $physId > $CAP_TMP 2>/dev/null; chmod 666 $CAP_TMP; echo OK\n")
             out.flush()
-            if (inp.readLine()?.trim() != "OK") { closeRootShell(); return null }
+            val line = RootTouchInjector.readLineWithTimeout(inp, ROOT_CAPTURE_TIMEOUT_MS) { closeRootShell() }
+            if (line?.trim() != "OK") {
+                Log.w(TAG, "capture via shell persisten timeout/gagal (>${ROOT_CAPTURE_TIMEOUT_MS}ms) → restart shell")
+                closeRootShell()
+                return null
+            }
             val f = java.io.File(CAP_TMP)
             val len = f.length().toInt()
             if (len < 16) return null
@@ -1429,13 +1436,15 @@ class GardenService : AccessibilityService() {
                 Log.d(TAG, "Initializing RapidOCR...")
                 val mm = ModelManager(applicationContext)
                 val modelFiles = mm.ensureModels()
-                ocrProcessor = OcrProcessor(applicationContext, modelFiles)
-                // OCR khusus captcha — reuse det+cls, rec+dict khusus
+                val baseOcr = OcrProcessor(applicationContext, modelFiles)
+                ocrProcessor = baseOcr
+                // OCR khusus captcha — berbagi sesi det+cls dari OCR utama (hemat RAM ~20-40 MB),
+                // hanya memuat rec.onnx + dict.txt khusus captcha.
                 try {
                     val capFiles = mm.ensureCaptchaModels(modelFiles)
                     if (capFiles != null) {
-                        captchaOcrProcessor = OcrProcessor(applicationContext, capFiles)
-                        Log.d(TAG, "Captcha OCR ready (rec=${capFiles.version})")
+                        captchaOcrProcessor = baseOcr.createWithSharedDetCls(capFiles)
+                        Log.d(TAG, "Captcha OCR ready (rec=${capFiles.version}, shared det+cls)")
                     } else {
                         Log.w(TAG, "Captcha OCR model tidak ada, pakai OCR umum")
                     }
@@ -1529,8 +1538,9 @@ class GardenService : AccessibilityService() {
         mediaProjection?.stop()
         virtualDisplay?.release()
         imageReader?.close()
-        ocrProcessor?.close()
+        // Tutup captchaOcrProcessor duluan (peminjam sesi det+cls) baru ocrProcessor utama (pemilik).
         captchaOcrProcessor?.close()
+        ocrProcessor?.close()
         mediaProjection = null; imageReader = null; virtualDisplay = null; ocrProcessor = null; captchaOcrProcessor = null; ocrReady = false
         stopForeground(true)
         floatingControl?.refreshState()

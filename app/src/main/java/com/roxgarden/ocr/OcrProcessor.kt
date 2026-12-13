@@ -57,7 +57,9 @@ class OcrProcessor(
     private val context: Context,
     private val modelFiles: ModelFiles,
     private val useAngleClassification: Boolean = true,
-    private val debugOptions: DebugOptions = DebugOptions()
+    private val debugOptions: DebugOptions = DebugOptions(),
+    sharedDetectionSession: OrtSession? = null,
+    sharedClassificationSession: OrtSession? = null
 ) {
     companion object {
         private const val MIN_RECOGNITION_SCORE = 0.8f
@@ -65,12 +67,33 @@ class OcrProcessor(
         private const val ANGLE_ASPECT_RATIO_THRESHOLD = 0.5f
         private const val LOW_CONFIDENCE_THRESHOLD = 0.65f
         private const val DEBUG_TAG = "OnnxOcrDebug"
+
+        /**
+         * Logika penutupan sesi berbasis kepemilikan (murni JVM untuk unit test):
+         * - recognition session SELALU ditutup (selalu milik sendiri).
+         * - detection & classification hanya ditutup bila dimiliki sendiri.
+         */
+        internal fun closeOwnedSessions(
+            ownsDet: Boolean,
+            ownsCls: Boolean,
+            closeDet: () -> Unit,
+            closeRec: () -> Unit,
+            closeCls: () -> Unit
+        ) {
+            runCatching { closeRec() }
+            if (ownsDet) runCatching { closeDet() }
+            if (ownsCls) runCatching { closeCls() }
+        }
     }
 
     private val ortEnv = OrtEnvironment.getEnvironment()
     private val sessionOptions = OrtSession.SessionOptions().apply {
         setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
     }
+
+    // Sesi yang dipinjam dari OcrProcessor lain TIDAK boleh ditutup saat close() ini dipanggil.
+    private val ownsDetectionSession: Boolean = sharedDetectionSession == null
+    private val ownsClassificationSession: Boolean = sharedClassificationSession == null
 
     private lateinit var detectionSession: OrtSession
     private lateinit var recognitionSession: OrtSession
@@ -79,18 +102,52 @@ class OcrProcessor(
     private lateinit var characterDict: List<String>
 
     init {
-        loadSessions()
+        loadSessions(sharedDetectionSession, sharedClassificationSession)
         loadCharacterDict()
     }
 
-    private fun loadSessions() {
-        detectionSession = ortEnv.createSession(modelFiles.detectionModel.absolutePath, sessionOptions)
-        recognitionSession = ortEnv.createSession(modelFiles.recognitionModel.absolutePath, sessionOptions)
+    private fun loadSessions(sharedDet: OrtSession?, sharedCls: OrtSession?) {
+        var ownedDetection: OrtSession? = null
+        var ownedRecognition: OrtSession? = null
+        var ownedClassification: OrtSession? = null
+        try {
+            if (sharedDet == null) {
+                ownedDetection = ortEnv.createSession(modelFiles.detectionModel.absolutePath, sessionOptions)
+            }
+            ownedRecognition = ortEnv.createSession(modelFiles.recognitionModel.absolutePath, sessionOptions)
+            if (useAngleClassification && sharedCls == null) {
+                ownedClassification = ortEnv.createSession(modelFiles.classificationModel.absolutePath, sessionOptions)
+            }
 
-        if (useAngleClassification) {
-            classificationSession = ortEnv.createSession(modelFiles.classificationModel.absolutePath, sessionOptions)
+            detectionSession = sharedDet ?: checkNotNull(ownedDetection)
+            recognitionSession = checkNotNull(ownedRecognition)
+            classificationSession = if (useAngleClassification) (sharedCls ?: ownedClassification) else null
+        } catch (t: Throwable) {
+            closeOwnedSessions(
+                ownsDet = true,
+                ownsCls = true,
+                closeDet = { ownedDetection?.close() },
+                closeRec = { ownedRecognition?.close() },
+                closeCls = { ownedClassification?.close() }
+            )
+            runCatching { sessionOptions.close() }
+            throw t
         }
     }
+
+    /**
+     * Buat OcrProcessor kedua (mis. khusus captcha) yang berbagi sesi det & cls dari
+     * instance ini sehingga det.onnx & cls.onnx tidak dimuat dua kali ke RAM.
+     */
+    fun createWithSharedDetCls(newModelFiles: ModelFiles): OcrProcessor =
+        OcrProcessor(
+            context = context,
+            modelFiles = newModelFiles,
+            useAngleClassification = useAngleClassification,
+            debugOptions = debugOptions,
+            sharedDetectionSession = detectionSession,
+            sharedClassificationSession = classificationSession
+        )
 
     private fun loadCharacterDict() {
         modelFiles.dictionaryFile.inputStream().use { stream ->
@@ -350,9 +407,14 @@ class OcrProcessor(
     }
 
     fun close() {
-        detectionSession.close()
-        recognitionSession.close()
-        classificationSession?.close()
+        closeOwnedSessions(
+            ownsDetectionSession,
+            ownsClassificationSession,
+            { detectionSession.close() },
+            { recognitionSession.close() },
+            { classificationSession?.close() }
+        )
+        runCatching { sessionOptions.close() }
     }
 }
 
