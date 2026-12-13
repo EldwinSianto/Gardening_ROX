@@ -39,6 +39,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cbAutoGarden: CheckBox
     private lateinit var cbAutoHunt: CheckBox
     private lateinit var btnCocMerchantGroup: Button
+    private lateinit var cbEtAutoBuyKey: CheckBox
+    private lateinit var btnEtTargetFloor: Button
     private lateinit var btnMonsterSlot: Button
     private lateinit var projectionManager: MediaProjectionManager
 
@@ -127,6 +129,13 @@ class MainActivity : AppCompatActivity() {
         btnCocMerchantGroup = Button(this).apply {
             setOnClickListener { showCocMerchantPickerDialog() }
         }
+        cbEtAutoBuyKey = CheckBox(this).apply {
+            text = "🗼 Endless Tower: Auto-beli Tower Key (50k Zeny)"
+            setOnCheckedChangeListener { _, isChecked -> BotConfig.setEtAutoBuyKey(this@MainActivity, isChecked) }
+        }
+        btnEtTargetFloor = Button(this).apply {
+            setOnClickListener { showEtTargetFloorDialog() }
+        }
         cbAutoGarden = CheckBox(this).apply {
             text = "🌱 Auto Gardening"
             setOnCheckedChangeListener { _, isChecked -> BotConfig.setEnableGardening(this@MainActivity, isChecked) }
@@ -150,9 +159,11 @@ class MainActivity : AppCompatActivity() {
             p.addView(cbAutoGuildOrder, idx + 3)
             p.addView(cbAutoCoc, idx + 4)
             p.addView(btnCocMerchantGroup, idx + 5)
-            p.addView(cbAutoGarden, idx + 6)
-            p.addView(cbAutoHunt, idx + 7)
-            p.addView(btnMonsterSlot, idx + 8)
+            p.addView(cbEtAutoBuyKey, idx + 6)
+            p.addView(btnEtTargetFloor, idx + 7)
+            p.addView(cbAutoGarden, idx + 8)
+            p.addView(cbAutoHunt, idx + 9)
+            p.addView(btnMonsterSlot, idx + 10)
         }
         syncBotSettingsUi()
 
@@ -323,6 +334,8 @@ class MainActivity : AppCompatActivity() {
         cbAutoGuildOrder.isChecked = cfg.enableGuildOrders
         cbAutoCoc.isChecked = cfg.enableCoc
         btnCocMerchantGroup.text = "🪙 Grup CoC: ${cfg.cocMerchantGroup.displayName}"
+        cbEtAutoBuyKey.isChecked = cfg.etAutoBuyKey
+        btnEtTargetFloor.text = formatEtTargetLabel(cfg.etTargetFloor)
         cbAutoGarden.isChecked = cfg.enableGardening
         cbAutoHunt.isChecked = cfg.enableIdleHunt
         btnMonsterSlot.text = "⚔ Slot Monster Odin: Kartu #${cfg.monsterSlotIndex + 1}"
@@ -339,6 +352,30 @@ class MainActivity : AppCompatActivity() {
                 BotConfig.setCocMerchantGroup(this, chosen)
                 btnCocMerchantGroup.text = "🪙 Grup CoC: ${chosen.displayName}"
                 tvStatus.text = "Grup CoC: ${chosen.displayName}"
+                dialog.dismiss()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun formatEtTargetLabel(floor: Int): String =
+        if (floor <= 0) "🗼 Target Endless Tower: Panjat terus (sampai mati)"
+        else "🗼 Target Endless Tower: Berhenti di Lantai $floor"
+
+    private fun showEtTargetFloorDialog() {
+        val options = intArrayOf(0, 21, 40, 60, 80, 100)
+        val labels = options.map { f ->
+            if (f == 0) "Panjat terus (sampai batas mati)" else "Berhenti di Lantai $f"
+        }.toTypedArray()
+        val cur = BotConfig.load(this).etTargetFloor
+        val curIdx = options.indexOf(cur).coerceAtLeast(0)
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Target Lantai Endless Tower")
+            .setSingleChoiceItems(labels, curIdx) { dialog, which ->
+                val chosen = options[which]
+                BotConfig.setEtTargetFloor(this, chosen)
+                btnEtTargetFloor.text = formatEtTargetLabel(chosen)
+                tvStatus.text = formatEtTargetLabel(chosen)
                 dialog.dismiss()
             }
             .setNegativeButton("Batal", null)

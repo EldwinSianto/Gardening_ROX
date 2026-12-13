@@ -26,6 +26,7 @@ internal class ServiceReceiverRegistry(
     private val onDailyMission: (max: Int, skipNav: Boolean) -> Unit,
     private val onGuildOrder: (max: Int) -> Unit,
     private val onCocMission: (groupId: String?, max: Int) -> Unit,
+    private val onEndlessTower: (targetFloor: Int?, maxDeaths: Int?, autoBuyKey: Boolean?) -> Unit = { _, _, _ -> },
     private val onOdinTest: () -> Unit,
     private val onWeatherTest: () -> Unit,
     private val onNavTest: (plant: String?, city: String?) -> Unit,
@@ -60,6 +61,17 @@ internal class ServiceReceiverRegistry(
             val groupId = intent?.getStringExtra("group")
             val max = intent?.getIntExtra("max", 10) ?: 10
             onCocMission(groupId, max)
+        }
+    }
+
+    // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.RUN_ENDLESS_TOWER [--ei target 40] [--ei maxdeaths 2] [--ez autobuy true]
+    private val endlessTowerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            syncDisplayForTestBroadcast()
+            val target = if (intent?.hasExtra("target") == true) intent.getIntExtra("target", 0) else null
+            val maxDeaths = if (intent?.hasExtra("maxdeaths") == true) intent.getIntExtra("maxdeaths", 2) else null
+            val autoBuy = if (intent?.hasExtra("autobuy") == true) intent.getBooleanExtra("autobuy", false) else null
+            onEndlessTower(target, maxDeaths, autoBuy)
         }
     }
 
@@ -126,6 +138,8 @@ internal class ServiceReceiverRegistry(
         register(guildOrderReceiver, ACTION_RUN_GUILD_ORDER)
         // ── COC MISSION test trigger (removable) ──
         register(cocMissionReceiver, ACTION_RUN_COC_MISSION)
+        // ── ENDLESS TOWER test trigger (removable) ──
+        register(endlessTowerReceiver, ACTION_RUN_ENDLESS_TOWER)
         // ───────────────────────────────────────
     }
 
@@ -138,6 +152,7 @@ internal class ServiceReceiverRegistry(
         try { context.unregisterReceiver(odinTestReceiver) } catch (_: Throwable) {}      // ODIN BURN (removable)
         try { context.unregisterReceiver(guildOrderReceiver) } catch (_: Throwable) {}    // GUILD ORDER (removable)
         try { context.unregisterReceiver(cocMissionReceiver) } catch (_: Throwable) {}    // COC MISSION (removable)
+        try { context.unregisterReceiver(endlessTowerReceiver) } catch (_: Throwable) {}  // ENDLESS TOWER (removable)
     }
 
     companion object {
@@ -151,5 +166,6 @@ internal class ServiceReceiverRegistry(
         const val ACTION_BURN_ODIN = "com.roxgarden.BURN_ODIN"
         const val ACTION_RUN_GUILD_ORDER = "com.roxgarden.RUN_GUILD_ORDER"
         const val ACTION_RUN_COC_MISSION = "com.roxgarden.RUN_COC_MISSION"
+        const val ACTION_RUN_ENDLESS_TOWER = "com.roxgarden.RUN_ENDLESS_TOWER"
     }
 }

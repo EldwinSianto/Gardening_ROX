@@ -11,6 +11,8 @@ import com.roxgarden.daily.CarnivalScanner
 import com.roxgarden.daily.CocMissionRunner
 import com.roxgarden.daily.CocResult
 import com.roxgarden.daily.DailyMissionRunner
+import com.roxgarden.daily.EndlessTowerResult
+import com.roxgarden.daily.EndlessTowerRunner
 import com.roxgarden.daily.GuildOrderRunner
 import com.roxgarden.daily.OdinManager
 import kotlinx.coroutines.Job
@@ -33,6 +35,7 @@ internal class ActivityJobCoordinator(
     private val dailyMissionRunner: DailyMissionRunner,
     private val guildOrderRunner: GuildOrderRunner,
     private val cocMissionRunner: CocMissionRunner,
+    private val endlessTowerRunner: EndlessTowerRunner,
     private val odinManager: OdinManager,
     private val carnivalScanner: CarnivalScanner,
     private val orchestrator: BotOrchestrator,
@@ -67,6 +70,7 @@ internal class ActivityJobCoordinator(
     @Volatile var guildOrderCooldownUntilMs: Long = 0L
     @Volatile var cocMissionJob: Job? = null
     @Volatile var cocCooldownUntilMs: Long = 0L
+    @Volatile var endlessTowerJob: Job? = null
     @Volatile var odinBurnJob: Job? = null
     @Volatile var huntMonsterJob: Job? = null
     // True saat Odin >= 8400 terdeteksi di START: gardening dijalankan dulu untuk menghabiskan
@@ -278,6 +282,59 @@ internal class ActivityJobCoordinator(
         }
     }
 
+    fun startEndlessTower(
+        targetFloor: Int = BotConfig.load(service).etTargetFloor,
+        maxDeaths: Int = BotConfig.load(service).etMaxDeaths,
+        autoBuyKey: Boolean = BotConfig.load(service).etAutoBuyKey
+    ) {
+        if (isGardenPaused() || isHandlingCaptcha()) {
+            Log.w(TAG, "Endless Tower ditolak: bot sedang sibuk (paused=${isGardenPaused()} captcha=${isHandlingCaptcha()})")
+            hud("⚠ ET ditolak, bot sibuk")
+            return
+        }
+        cancelAllActiveWork(
+            cancelOrchestrator = false,
+            cancelDaily = true,
+            cancelOdin = true,
+            cancelGuildOrder = true,
+            cancelCoc = true,
+            cancelEndlessTower = true
+        )
+        orchestrator.setPhase(BotPhase.ENDLESS_TOWER)
+        setGardenPaused(true)
+        handler.removeCallbacks(gardenLoop())
+        endlessTowerJob = scope.launch {
+            var res = EndlessTowerResult(0, 0, 0, 0, hitBlocker = false, stopReason = "init")
+            try {
+                res = endlessTowerRunner.run(
+                    targetFloor = targetFloor,
+                    maxDeaths = maxDeaths,
+                    autoBuyKey = autoBuyKey
+                )
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                Log.d(TAG, "Endless Tower dihentikan oleh user (STOP)")
+            } catch (t: Throwable) {
+                Log.e(TAG, "Endless Tower crash: ${t.javaClass.simpleName}: ${t.message}")
+                hud("💥 ET error")
+                res = EndlessTowerResult(0, 0, 0, 0, hitBlocker = true, stopReason = t.message ?: "crash")
+            } finally {
+                endlessTowerJob = null
+                if (!isRunning()) {
+                    setGardenPaused(false)
+                    orchestrator.setPhase(BotPhase.IDLE)
+                    Log.d(TAG, "=== ENDLESS TOWER dihentikan (bot OFF) ===")
+                } else {
+                    markGardenActivity()
+                    setGardenPaused(false)
+                    orchestrator.setPhase(BotPhase.IDLE)
+                    hud("🗼 ET selesai: F${res.highestFloor} (Angeling +${res.angelingBought})")
+                    Log.d(TAG, "=== ENDLESS TOWER selesai (highest=F${res.highestFloor}, cleared=${res.floorsCleared}, angeling=${res.angelingBought}, deaths=${res.deaths}, reason=${res.stopReason}) ===")
+                }
+                floatingControl()?.refreshState()
+            }
+        }
+    }
+
     /**
      * Jalankan pembakaran Odin ke monster (Recommended Training Points).
      * Mengikuti kontrak pause/resume yang sama dengan startDailyMission().
@@ -346,7 +403,8 @@ internal class ActivityJobCoordinator(
         cancelOdin: Boolean = true,
         cancelHunt: Boolean = true,
         cancelGuildOrder: Boolean = true,
-        cancelCoc: Boolean = true
+        cancelCoc: Boolean = true,
+        cancelEndlessTower: Boolean = true
     ) {
         bumpLoopGeneration()
         handler.removeCallbacks(gardenLoop())
@@ -376,6 +434,10 @@ internal class ActivityJobCoordinator(
         if (cancelCoc) {
             cocMissionJob?.cancel()
             cocMissionJob = null
+        }
+        if (cancelEndlessTower) {
+            endlessTowerJob?.cancel()
+            endlessTowerJob = null
         }
         if (cancelOrchestrator) {
             orchestratorJob?.cancel()

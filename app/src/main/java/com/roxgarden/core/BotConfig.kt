@@ -20,6 +20,9 @@ data class BotSettings(
     val enableIdleHunt: Boolean = true,
     val enableCoc: Boolean = false,
     val cocMerchantGroup: CocMerchantGroup = CocMerchantGroup.CAT_HAND,
+    val etTargetFloor: Int = 0,
+    val etMaxDeaths: Int = 2,
+    val etAutoBuyKey: Boolean = false,
     val odinHighThreshold: Int = 8400,
     val odinMinBurn: Int = 10,
     val staminaFullMargin: Int = 100,
@@ -36,6 +39,9 @@ object BotConfig {
     private const val KEY_ENABLE_IDLE_HUNT = "fa_enable_idle_hunt"
     private const val KEY_ENABLE_COC = "fa_enable_coc"
     private const val KEY_COC_MERCHANT_GROUP = "fa_coc_merchant_group"
+    private const val KEY_ET_TARGET_FLOOR = "fa_et_target_floor"
+    private const val KEY_ET_MAX_DEATHS = "fa_et_max_deaths"
+    private const val KEY_ET_AUTO_BUY_KEY = "fa_et_auto_buy_key"
     private const val KEY_ODIN_HIGH = "fa_odin_high"
     private const val KEY_ODIN_MIN = "fa_odin_min"
     private const val KEY_STAM_MARGIN = "fa_stam_margin"
@@ -63,6 +69,9 @@ object BotConfig {
             enableIdleHunt = p.getBoolean(KEY_ENABLE_IDLE_HUNT, true),
             enableCoc = p.getBoolean(KEY_ENABLE_COC, false),
             cocMerchantGroup = CocMerchantGroup.fromId(p.getString(KEY_COC_MERCHANT_GROUP, null)),
+            etTargetFloor = p.getInt(KEY_ET_TARGET_FLOOR, 0).coerceIn(0, 200),
+            etMaxDeaths = p.getInt(KEY_ET_MAX_DEATHS, 2).coerceIn(1, 10),
+            etAutoBuyKey = p.getBoolean(KEY_ET_AUTO_BUY_KEY, false),
             odinHighThreshold = p.getInt(KEY_ODIN_HIGH, 8400).coerceIn(2000, 9900),
             odinMinBurn = p.getInt(KEY_ODIN_MIN, 10).coerceIn(1, 2000),
             staminaFullMargin = p.getInt(KEY_STAM_MARGIN, 100).coerceIn(10, 1000),
@@ -100,6 +109,18 @@ object BotConfig {
 
     fun setCocMerchantGroup(ctx: Context, group: CocMerchantGroup) {
         prefs(ctx).edit().putString(KEY_COC_MERCHANT_GROUP, group.id).apply()
+    }
+
+    fun setEtTargetFloor(ctx: Context, floor: Int) {
+        prefs(ctx).edit().putInt(KEY_ET_TARGET_FLOOR, floor.coerceIn(0, 200)).apply()
+    }
+
+    fun setEtMaxDeaths(ctx: Context, maxDeaths: Int) {
+        prefs(ctx).edit().putInt(KEY_ET_MAX_DEATHS, maxDeaths.coerceIn(1, 10)).apply()
+    }
+
+    fun setEtAutoBuyKey(ctx: Context, v: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_ET_AUTO_BUY_KEY, v).apply()
     }
 
     fun setMonsterSlotIndex(ctx: Context, slot: Int) {

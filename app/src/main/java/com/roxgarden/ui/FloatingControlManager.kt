@@ -43,6 +43,7 @@ class FloatingControlManager(
     private val onRunDaily: () -> Unit,
     private val onRunGuildOrder: () -> Unit = {},
     private val onRunCoc: () -> Unit = {},
+    private val onRunEndlessTower: () -> Unit = {},
     private val onToggleHud: () -> Unit,
     private val onToggleWatch: () -> Unit,
     private val onToggleDebug: () -> Unit,
@@ -371,9 +372,18 @@ class FloatingControlManager(
                 mainHandler.postDelayed({ refreshStateOnMain() }, 250)
             }, 350)
         }
-        row2.addView(dailyBtn, weightLp(ctx, rightMarginDp = 4))
-        row2.addView(guildBtn, weightLp(ctx, rightMarginDp = 4))
-        row2.addView(cocBtn, weightLp(ctx, rightMarginDp = 0))
+        val etBtn = makeActionButton(ctx, "🗼 ET", Color.rgb(15, 118, 110), 11.5f) {
+            expanded = false
+            syncExpandedUI()
+            mainHandler.postDelayed({
+                onRunEndlessTower()
+                mainHandler.postDelayed({ refreshStateOnMain() }, 250)
+            }, 350)
+        }
+        row2.addView(dailyBtn, weightLp(ctx, rightMarginDp = 3))
+        row2.addView(guildBtn, weightLp(ctx, rightMarginDp = 3))
+        row2.addView(cocBtn, weightLp(ctx, rightMarginDp = 3))
+        row2.addView(etBtn, weightLp(ctx, rightMarginDp = 0))
         panel.addView(row2)
 
         // Baris 3: Toggle overlay (HUD / Live Box / Kalibrasi)

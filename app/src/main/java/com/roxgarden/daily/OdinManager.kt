@@ -637,6 +637,11 @@ class OdinManager(
         setAutoFight(wantOn = false)
     }
 
+    /** Nyalakan auto-fight jika sedang OFF (mis. saat masuk lantai Endless Tower). */
+    suspend fun ensureAutoFightOn() {
+        setAutoFight(wantOn = true)
+    }
+
     /**
      * Jalankan sesi bakar Odin ke monster lewat Recommended Training Points.
      * @param staminaDeficit sisa stamina yang perlu diisi (null = asumsi penuh 2000).

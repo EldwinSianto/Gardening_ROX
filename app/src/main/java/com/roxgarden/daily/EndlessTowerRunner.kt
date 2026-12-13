@@ -1,0 +1,971 @@
+package com.roxgarden.daily
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.util.Log
+import com.roxgarden.ocr.OcrProcessor
+import kotlinx.coroutines.delay
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+/** Hasil eksekusi satu sesi [EndlessTowerRunner]. */
+data class EndlessTowerResult(
+    val highestFloor: Int,
+    val floorsCleared: Int,
+    val angelingBought: Int,
+    val deaths: Int,
+    val hitBlocker: Boolean,
+    val stopReason: String
+)
+
+/** Klasifikasi ruangan/event Endless Tower berdasarkan HUD Objective & modal. */
+internal enum class EtRoomType {
+    BLESSING_MODAL,
+    REST_SHOP_FLOOR,
+    CHOICE_TOTEM,
+    CHOICE_CHEST,
+    BOSS_ACTIVE,
+    BOSS_PORTAL,
+    NORMAL_MOB,
+    DEATH_DIALOG,
+    UNKNOWN
+}
+
+/** Hasil pembacaan HUD Endless Tower per tick. */
+internal data class EtHudState(
+    val inTower: Boolean,
+    val floor: Int?,
+    val roomType: EtRoomType,
+    val blueCoins: Int?,
+    val rawTexts: List<OcrTextHit>
+)
+
+/** Titik terdeteksi pada fraksi layar (0..1). */
+internal data class PortalPoint(
+    val xFrac: Float,
+    val yFrac: Float,
+    val pixelCount: Int,
+    val colorTag: String
+)
+
+/** Perintah swipe joystick terhitung (fraksi layar + durasi ms). */
+internal data class JoystickMove(
+    val startX: Float,
+    val startY: Float,
+    val endX: Float,
+    val endY: Float,
+    val durationMs: Long
+)
+
+/**
+ * Otomasi **Endless Tower** (siklus lengkap Lantai 1–21+ terverifikasi live di MuMu 1280×720):
+ *  - Navigasi masuk via Carnival -> `Endless Tower` -> `Go Now` (termasuk konfirmasi Butterfly Wing)
+ *  - Auto-Party solo & pilih lantai awal
+ *  - Pembelian opsional `Tower Key` (50.000 Zeny) di Sundries Store samping tower bila key = 0
+ *  - Penyelesaian 5 tipe ruangan/event:
+ *    1. **Normal Mob (`Defeated X/Y`)**: Auto-Battle ON hingga auto-teleport
+ *    2. **Special Choice (`Choose and defeat` -> `Opened 0/1`)**: T-junction -> Target Lock + Attack totem -> Minimap Red-Dot Steering ke peti
+ *    3. **Boss MVP (`Exterminate` -> `Claimed`)**: Jalan Utara masuk jarak aggro -> Auto-Battle ON -> setelah `Claimed`, Auto-Battle OFF & berdiri tepat di pusat portal berwarna (Biru/Merah/Oranye/Hijau) selama ~5 detik
+ *    4. **`Blessing of God` (kelipatan 10)**: Prioritas `Freyr - Heal` -> `Vidar - Blood Thirst` -> baris 1
+ *    5. **Rest & Merchant Shop (`Players ready 0/1`, kelipatan 20+1 seperti Lantai 21, 41, 61...)**: NPC Louis (`Mysterious Endless Merchant`) -> scroll bawah -> borong **`Angeling's Blessing`** (`HP Regen +5%`, 20 koin biru/stack) -> keluar lewat portal ujung Timur.
+ */
+class EndlessTowerRunner(
+    private val capture: () -> Bitmap?,
+    private val tap: (Float, Float) -> Unit,
+    private val swipe: (Float, Float, Float, Float, Long) -> Unit,
+    private val ocrProvider: () -> OcrProcessor?,
+    private val hud: (String) -> Unit,
+    private val closePanels: suspend () -> Unit,
+    private val markActivity: () -> Unit,
+    private val ensureAutoFightOn: suspend () -> Unit = {},
+    private val ensureAutoFightOff: suspend () -> Unit = {},
+    private val isRunning: () -> Boolean = { true }
+) {
+    companion object {
+        private const val TAG = "EndlessTower"
+
+        // --- Koordinat kanonik 1280x720 (terverifikasi live di MuMu) ---
+        private const val CARNIVAL_X = 0.697f          // 892 / 1280
+        private const val CARNIVAL_Y = 0.060f          // 43 / 720
+        private const val TOOLBAR_TOGGLE_X = 0.815f
+        private const val TOOLBAR_TOGGLE_Y = 0.064f
+
+        private const val ET_CARNIVAL_X = 0.359f       // 460 / 1280
+        private const val ET_CARNIVAL_Y = 0.344f       // 248 / 720
+        private const val GO_NOW_X = 0.500f            // 640 / 1280
+        private const val GO_NOW_Y = 0.838f            // 603 / 720
+        private const val BW_CONFIRM_X = 0.581f        // 744 / 1280
+        private const val BW_CONFIRM_Y = 0.674f        // 485 / 720
+
+        // NPC Endless Stone (Byalan Island)
+        private const val NPC_BTN_X = 0.863f           // 1105 / 1280
+        private const val NPC_CHECK_PROGRESS_Y = 0.413f // 297 / 720
+        private const val NPC_ENTER_Y = 0.508f          // 366 / 720
+        private const val NPC_SUNDRIES_Y = 0.604f       // 435 / 720
+        private const val NPC_MERCHANT_Y = 0.701f       // 505 / 720
+
+        // Floor picker & Auto-Party
+        private const val FLOOR_1_BTN_X = 0.870f       // 1113 / 1280
+        private const val FLOOR_1_BTN_Y = 0.264f       // 190 / 720
+        private const val PARTY_CONFIRM_X = 0.500f     // 640 / 1280
+        private const val PARTY_CONFIRM_Y = 0.644f     // 464 / 720
+        private const val PARTY_CLOSE_X = 0.954f       // 1221 / 1280
+        private const val PARTY_CLOSE_Y = 0.071f       // 51 / 720
+
+        // Sundries Store (Tower Key 50k Zeny)
+        private const val SUNDRIES_KEY_BUY_X = 0.883f  // 1130 / 1280
+        private const val SUNDRIES_KEY_BUY_Y = 0.369f  // 266 / 720
+
+        // Combat & Joystick
+        private const val JOY_CX = 0.168f              // 215 / 1280
+        private const val JOY_CY = 0.778f              // 560 / 720
+        private const val TARGET_LOCK_X = 0.833f       // 1066 / 1280
+        private const val TARGET_LOCK_Y = 0.926f       // 667 / 720
+        private const val ATTACK_BTN_X = 0.898f        // 1150 / 1280
+        private const val ATTACK_BTN_Y = 0.778f        // 560 / 720
+        private const val LEAVE_BTN_X = 0.815f         // 1043 / 1280
+        private const val LEAVE_BTN_Y = 0.257f         // 185 / 720
+
+        // Blessing of God (3 baris Select)
+        private const val BLESSING_SELECT_X = 0.742f   // 950 / 1280
+        private val BLESSING_SELECT_YS = floatArrayOf(
+            0.317f, // 228 / 720
+            0.500f, // 360 / 720
+            0.685f  // 493 / 720
+        )
+
+        // Floor 21 Rest & Mysterious Endless Merchant (Louis)
+        private const val MERCHANT_NPC_TAP_X = 0.645f  // 825 / 1280
+        private const val MERCHANT_NPC_TAP_Y = 0.424f  // 305 / 720
+        private const val STORE_SCROLL_X = 0.750f      // 960 / 1280
+        private const val STORE_SCROLL_START_Y = 0.800f
+        private const val STORE_SCROLL_END_Y = 0.250f
+        private const val ANGELING_PRICE_X = 0.883f    // 1130 / 1280
+        private const val ANGELING_PRICE_Y = 0.878f    // 632 / 720
+        private const val MODAL_PLUS_X = 0.507f        // 649 / 1280
+        private const val MODAL_PLUS_Y = 0.683f        // 492 / 720
+        private const val MODAL_PURCHASE_X = 0.479f    // 613 / 1280
+        private const val MODAL_PURCHASE_Y = 0.844f    // 608 / 720
+        private const val STORE_CLOSE_X = 0.948f       // 1214 / 1280
+        private const val STORE_CLOSE_Y = 0.089f       // 64 / 720
+
+        // Minimap & Region Map
+        private const val MINIMAP_TAP_X = 0.922f       // 1180 / 1280
+        private const val MINIMAP_TAP_Y = 0.181f       // 130 / 720
+        private const val MAP_CLOSE_X = 0.969f         // 1240 / 1280
+        private const val MAP_CLOSE_Y = 0.118f         // 85 / 720
+        private const val FLOOR21_MAP_EAST_X = 0.920f  // 1178 / 1280 (terverifikasi live pas di portal Timur)
+        private const val FLOOR21_MAP_EAST_Y = 0.444f  // 320 / 720
+
+        // Kaki karakter (titik acuan berdiri di atas portal berwarna)
+        private const val CHAR_FEET_X = 0.500f         // 640 / 1280
+        private const val CHAR_FEET_Y = 0.604f         // 435 / 720
+        private const val PORTAL_CENTER_TOLERANCE = 0.042f
+
+        const val ANGELING_COIN_COST = 20
+        const val ANGELING_MAX_STACK = 20
+        private const val STUCK_TIMEOUT_MS = 180_000L
+
+        private val FLOOR_REGEX = Regex("""floor\s*(\d{1,3})""", RegexOption.IGNORE_CASE)
+        private val PURE_INT_REGEX = Regex("""^\d{1,4}$""")
+
+        // ---- Helper murni (internal agar mudah diuji unit test JVM) ----
+
+        internal fun norm(s: String): String = s.lowercase().filter { it.isLetterOrDigit() }
+
+        /** Ekstrak nomor lantai dari teks OCR banner kanan-atas (`"Floor 20"` -> 20). */
+        internal fun parseFloorNumber(texts: List<OcrTextHit>): Int? {
+            for (hit in texts) {
+                if (hit.cxFrac < 0.80f || hit.cyFrac > 0.14f) continue
+                val m = FLOOR_REGEX.find(hit.text)
+                if (m != null) {
+                    val f = m.groupValues[1].toIntOrNull()
+                    if (f != null && f in 1..200) return f
+                }
+            }
+            // Fallback: kadang OCR memecah "Floor" dan "21" menjadi dua kotak berdekatan di kanan-atas.
+            val hasFloorLabel = texts.any {
+                it.cxFrac >= 0.85f && it.cyFrac <= 0.12f && norm(it.text).contains("floor")
+            }
+            if (hasFloorLabel) {
+                for (hit in texts) {
+                    if (hit.cxFrac < 0.90f || hit.cyFrac > 0.14f) continue
+                    val trimmed = hit.text.trim()
+                    if (PURE_INT_REGEX.matches(trimmed)) {
+                        val f = trimmed.toIntOrNull()
+                        if (f != null && f in 1..200) return f
+                    }
+                }
+            }
+            return null
+        }
+
+        /** Cek apakah banner `"Endless Tower"` tampil di kanan-atas. */
+        internal fun isEndlessTowerBannerVisible(texts: List<OcrTextHit>): Boolean {
+            return texts.any {
+                it.cxFrac >= 0.78f && it.cyFrac <= 0.12f &&
+                    (norm(it.text).contains("endlesstower") || norm(it.text).contains("endless"))
+            }
+        }
+
+        /**
+         * Baca jumlah koin biru Endless Tower dari area objective kanan (`x: 0.66..0.84, y: 0.33..0.46`)
+         * atau pojok kiri-atas toko (`x: 0.03..0.16, y: 0.01..0.10`).
+         */
+        internal fun parseBlueCoins(texts: List<OcrTextHit>, inStorePanel: Boolean = false): Int? {
+            for (hit in texts) {
+                val inBox = if (inStorePanel) {
+                    hit.cxFrac in 0.03f..0.16f && hit.cyFrac in 0.01f..0.10f
+                } else {
+                    hit.cxFrac in 0.66f..0.85f && hit.cyFrac in 0.35f..0.46f
+                }
+                if (!inBox) continue
+                val t = hit.text.trim()
+                if (PURE_INT_REGEX.matches(t)) {
+                    val v = t.toIntOrNull()
+                    if (v != null && v in 0..5000) return v
+                }
+            }
+            return null
+        }
+
+        /** Klasifikasikan tipe ruangan/event dari seluruh teks OCR di layar saat ini. */
+        internal fun classifyRoom(texts: List<OcrTextHit>): EtRoomType {
+            val allNorm = texts.map { norm(it.text) }
+            if (allNorm.any { it.contains("blessingofgod") || it.contains("selectoneblessing") }) {
+                return EtRoomType.BLESSING_MODAL
+            }
+            if (allNorm.any {
+                    it.contains("returntosavepoint") || it.contains("resurrect") ||
+                        (it.contains("revive") && !it.contains("revived"))
+                }) {
+                return EtRoomType.DEATH_DIALOG
+            }
+            val objHits = texts.filter { it.cxFrac in 0.62f..0.95f && it.cyFrac in 0.28f..0.48f }
+            val objNorm = objHits.map { norm(it.text) }
+
+            if (objNorm.any { it.contains("playersready") }) {
+                return EtRoomType.REST_SHOP_FLOOR
+            }
+            if (objNorm.any { it.contains("defeated") }) {
+                return EtRoomType.NORMAL_MOB
+            }
+            if (objNorm.any { it.contains("claimed") }) {
+                return EtRoomType.BOSS_PORTAL
+            }
+            if (objNorm.any { it.contains("exterminate") }) {
+                return EtRoomType.BOSS_ACTIVE
+            }
+            if (objNorm.any { it.contains("chooseanddefeat") || it.contains("greatestgeneral") }) {
+                return EtRoomType.CHOICE_TOTEM
+            }
+            if (objNorm.any { it.contains("opened") }) {
+                return EtRoomType.CHOICE_CHEST
+            }
+            return EtRoomType.UNKNOWN
+        }
+
+        /**
+         * Pilih indeks baris terbaik (0, 1, atau 2) pada modal `Blessing of God`.
+         * Prioritas:
+         *  1. `Freyr - Heal` / kata kunci `"heal"`
+         *  2. `Vidar - Blood Thirst` / kata kunci `"bloodthirst"` atau `"recover"`
+         *  3. Kata kunci `"hp"` / `"regen"`
+         *  4. Fallback baris 0 (atas).
+         */
+        internal fun chooseBlessingRow(texts: List<OcrTextHit>): Int {
+            fun rowTexts(yMin: Float, yMax: Float): String =
+                texts.filter { it.cxFrac in 0.28f..0.72f && it.cyFrac in yMin..yMax }
+                    .joinToString(" ") { norm(it.text) }
+
+            val rows = listOf(
+                rowTexts(0.20f, 0.41f),
+                rowTexts(0.41f, 0.59f),
+                rowTexts(0.59f, 0.78f)
+            )
+            rows.indexOfFirst { it.contains("heal") || it.contains("freyr") }.let { if (it >= 0) return it }
+            rows.indexOfFirst { it.contains("bloodthirst") || it.contains("recover") || it.contains("vidar") }
+                .let { if (it >= 0) return it }
+            rows.indexOfFirst { it.contains("regen") || it.contains("maxhp") }.let { if (it >= 0) return it }
+            return 0
+        }
+
+        /** Hitung berapa stack `Angeling's Blessing` (20 koin/stack) yang bisa dibeli. */
+        internal fun computeAngelingStacks(blueCoins: Int, remainingStock: Int = ANGELING_MAX_STACK): Int {
+            if (blueCoins < ANGELING_COIN_COST || remainingStock <= 0) return 0
+            return min(blueCoins / ANGELING_COIN_COST, remainingStock)
+        }
+
+        /**
+         * Deteksi pusat portal berwarna (Biru, Merah, Oranye, Hijau) di arena 3D Boss Floor.
+         * Mengembalikan centroid klaster piksel portal terbesar dalam fraksi layar (0..1),
+         * atau null bila tidak ada portal terlihat.
+         */
+        internal fun findColoredPortalCenter(bmp: Bitmap): PortalPoint? {
+            val w = bmp.width
+            val h = bmp.height
+            if (w < 64 || h < 64) return null
+
+            val x0 = (w * 0.16f).toInt()
+            val x1 = (w * 0.84f).toInt()
+            val y0 = (h * 0.24f).toInt()
+            val y1 = (h * 0.72f).toInt()
+            val step = max(2, w / 320)
+
+            var blueSumX = 0L; var blueSumY = 0L; var blueCnt = 0
+            var redSumX = 0L; var redSumY = 0L; var redCnt = 0
+            var orangeSumX = 0L; var orangeSumY = 0L; var orangeCnt = 0
+            var greenSumX = 0L; var greenSumY = 0L; var greenCnt = 0
+
+            val hsv = FloatArray(3)
+            var y = y0
+            while (y < y1) {
+                var x = x0
+                while (x < x1) {
+                    // Lewati area kotak objective kanan-tengah & karakter tepat di tengah
+                    val fx = x.toFloat() / w
+                    val fy = y.toFloat() / h
+                    val inObjectiveBox = fx >= 0.65f && fy <= 0.44f
+                    val inNewsBanner = fy <= 0.28f
+                    if (!inObjectiveBox && !inNewsBanner) {
+                        val px = bmp.getPixel(x, y)
+                        val r = Color.red(px)
+                        val g = Color.green(px)
+                        val b = Color.blue(px)
+                        Color.RGBToHSV(r, g, b, hsv)
+                        val hue = hsv[0]
+                        val sat = hsv[1]
+                        val v = hsv[2]
+                        if (sat >= 0.58f && v >= 0.62f) {
+                            when {
+                                // Biru-ungu bercahaya (portal biru)
+                                hue in 205f..255f && b >= 180 -> {
+                                    blueSumX += x; blueSumY += y; blueCnt++
+                                }
+                                // Oranye bercahaya (portal oranye)
+                                hue in 18f..45f && r >= 200 && g >= 100 -> {
+                                    orangeSumX += x; orangeSumY += y; orangeCnt++
+                                }
+                                // Hijau bercahaya (portal hijau)
+                                hue in 95f..155f && g >= 180 -> {
+                                    greenSumX += x; greenSumY += y; greenCnt++
+                                }
+                                // Merah cerah (portal merah — lebih ketat agar tidak kena karpet merah gelap)
+                                (hue <= 12f || hue >= 348f) && r >= 215 && sat >= 0.72f && v >= 0.78f -> {
+                                    redSumX += x; redSumY += y; redCnt++
+                                }
+                            }
+                        }
+                    }
+                    x += step
+                }
+                y += step
+            }
+
+            val candidates = listOf(
+                PortalPoint(if (blueCnt > 0) (blueSumX.toFloat() / blueCnt) / w else 0f,
+                    if (blueCnt > 0) (blueSumY.toFloat() / blueCnt) / h else 0f, blueCnt, "BLUE"),
+                PortalPoint(if (orangeCnt > 0) (orangeSumX.toFloat() / orangeCnt) / w else 0f,
+                    if (orangeCnt > 0) (orangeSumY.toFloat() / orangeCnt) / h else 0f, orangeCnt, "ORANGE"),
+                PortalPoint(if (greenCnt > 0) (greenSumX.toFloat() / greenCnt) / w else 0f,
+                    if (greenCnt > 0) (greenSumY.toFloat() / greenCnt) / h else 0f, greenCnt, "GREEN"),
+                PortalPoint(if (redCnt > 0) (redSumX.toFloat() / redCnt) / w else 0f,
+                    if (redCnt > 0) (redSumY.toFloat() / redCnt) / h else 0f, redCnt, "RED")
+            )
+            val best = candidates.maxByOrNull { it.pixelCount } ?: return null
+            return if (best.pixelCount >= 18) best else null
+        }
+
+        /**
+         * Hitung swipe joystick untuk melangkah dari kaki karakter `(CHAR_FEET_X, CHAR_FEET_Y)`
+         * ke pusat portal. Return null bila sudah cukup dekat (tinggal berdiri diam 5 detik).
+         */
+        internal fun computePortalJoystickSwipe(
+            portalXFrac: Float,
+            portalYFrac: Float,
+            tolerance: Float = PORTAL_CENTER_TOLERANCE
+        ): JoystickMove? {
+            val dx = portalXFrac - CHAR_FEET_X
+            val dy = portalYFrac - CHAR_FEET_Y
+            val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (dist <= tolerance) return null
+
+            val nx = dx / dist
+            val ny = dy / dist
+            val radiusX = 0.085f
+            val radiusY = 0.145f
+            val durationMs = (dist * 3400f).toLong().coerceIn(220L, 1400L)
+            return JoystickMove(
+                startX = JOY_CX,
+                startY = JOY_CY,
+                endX = (JOY_CX + nx * radiusX).coerceIn(0.03f, 0.32f),
+                endY = (JOY_CY + ny * radiusY).coerceIn(0.55f, 0.96f),
+                durationMs = durationMs
+            )
+        }
+
+        /**
+         * Hitung arah dari panah kuning karakter ke titik merah target di minimap kanan-atas
+         * (`x: 0.85..0.99, y: 0.07..0.29`). Dipakai di lantai peti/totem (`Opened 0/1`).
+         */
+        internal fun computeMinimapRedDotMove(bmp: Bitmap): JoystickMove? {
+            val w = bmp.width
+            val h = bmp.height
+            if (w < 64 || h < 64) return null
+
+            val x0 = (w * 0.855f).toInt()
+            val x1 = (w * 0.985f).toInt()
+            val y0 = (h * 0.075f).toInt()
+            val y1 = (h * 0.285f).toInt()
+
+            var yelX = 0L; var yelY = 0L; var yelCnt = 0
+            var redX = 0L; var redY = 0L; var redCnt = 0
+
+            for (y in y0 until y1 step 2) {
+                for (x in x0 until x1 step 2) {
+                    val px = bmp.getPixel(x, y)
+                    val r = Color.red(px)
+                    val g = Color.green(px)
+                    val b = Color.blue(px)
+                    if (r >= 210 && g >= 180 && b <= 90) {
+                        yelX += x; yelY += y; yelCnt++
+                    } else if (r >= 195 && g <= 70 && b <= 70) {
+                        redX += x; redY += y; redCnt++
+                    }
+                }
+            }
+            if (yelCnt < 4 || redCnt < 4) return null
+            val dx = (redX.toFloat() / redCnt) - (yelX.toFloat() / yelCnt)
+            val dy = (redY.toFloat() / redCnt) - (yelY.toFloat() / yelCnt)
+            val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (dist < 6f) return null
+
+            val nx = dx / dist
+            val ny = dy / dist
+            val durationMs = (dist * 32f).toLong().coerceIn(300L, 1400L)
+            return JoystickMove(
+                startX = JOY_CX,
+                startY = JOY_CY,
+                endX = (JOY_CX + nx * 0.085f).coerceIn(0.03f, 0.32f),
+                endY = (JOY_CY + ny * 0.145f).coerceIn(0.55f, 0.96f),
+                durationMs = durationMs
+            )
+        }
+    }
+
+    /**
+     * Jalankan sesi Endless Tower:
+     * @param targetFloor Batas lantai berhenti (`0` = panjat terus sampai batas mati).
+     * @param maxDeaths Batas jumlah kematian sebelum otomatis tap `Leave`.
+     * @param autoBuyKey Bila true dan Tower Key habis, coba beli 1 key (50k Zeny) di Sundries Store.
+     */
+    suspend fun run(
+        targetFloor: Int = 0,
+        maxDeaths: Int = 2,
+        autoBuyKey: Boolean = false
+    ): EndlessTowerResult {
+        Log.d(TAG, "=== START EndlessTowerRunner (targetFloor=$targetFloor, maxDeaths=$maxDeaths, autoBuyKey=$autoBuyKey) ===")
+        hud("🗼 Endless Tower: mulai...")
+
+        var highestFloor = 0
+        var startFloor: Int? = null
+        var angelingBought = 0
+        var deaths = 0
+
+        try {
+            // 1. Cek apakah karakter SUDAH berada di dalam Endless Tower (mis. resume langsung dari Lantai 21!)
+            val initialState = readHudState()
+            if (!initialState.inTower) {
+                val entered = navigateAndEnterTower(autoBuyKey)
+                if (!entered) {
+                    return EndlessTowerResult(0, 0, 0, 0, hitBlocker = true, stopReason = "failed_enter_tower")
+                }
+            } else {
+                Log.d(TAG, "Sudah berada di dalam Endless Tower (Floor ${initialState.floor})")
+            }
+
+            // 2. Main State-Machine Loop di dalam Endless Tower
+            var lastFloor = initialState.floor ?: 0
+            var lastProgressMs = System.currentTimeMillis()
+            var shopVisitedFloor = -1
+            var bossEngagedFloor = -1
+            var portalSearchIdx = 0
+
+            while (isRunning()) {
+                markActivity()
+                val state = readHudState()
+                val floor = state.floor ?: lastFloor
+
+                if (!state.inTower && state.roomType != EtRoomType.BLESSING_MODAL && state.roomType != EtRoomType.DEATH_DIALOG) {
+                    // Verifikasi ulang 1 kali agar tidak false-exit saat transisi loading screen antar lantai
+                    delay(2000)
+                    val retry = readHudState()
+                    if (!retry.inTower && retry.roomType == EtRoomType.UNKNOWN) {
+                        Log.d(TAG, "Keluar dari Endless Tower (terakhir Floor $highestFloor)")
+                        return EndlessTowerResult(
+                            highestFloor = highestFloor,
+                            floorsCleared = if (startFloor != null) (highestFloor - startFloor).coerceAtLeast(0) else highestFloor,
+                            angelingBought = angelingBought,
+                            deaths = deaths,
+                            hitBlocker = false,
+                            stopReason = "exited_tower"
+                        )
+                    }
+                    continue
+                }
+
+                if (floor > 0) {
+                    if (startFloor == null) startFloor = floor
+                    if (floor > highestFloor) highestFloor = floor
+                    if (floor != lastFloor) {
+                        Log.d(TAG, "Naik lantai: Floor $lastFloor -> Floor $floor")
+                        lastFloor = floor
+                        lastProgressMs = System.currentTimeMillis()
+                        portalSearchIdx = 0
+                    }
+                }
+
+                // Cek targetFloor
+                if (targetFloor > 0 && floor >= targetFloor) {
+                    hud("🗼 Target Floor $targetFloor tercapai -> keluar")
+                    leaveTower()
+                    return EndlessTowerResult(
+                        highestFloor = highestFloor,
+                        floorsCleared = (highestFloor - (startFloor ?: floor)).coerceAtLeast(0),
+                        angelingBought = angelingBought,
+                        deaths = deaths,
+                        hitBlocker = false,
+                        stopReason = "target_floor_reached"
+                    )
+                }
+
+                // Watchdog stuck per lantai
+                if (System.currentTimeMillis() - lastProgressMs > STUCK_TIMEOUT_MS) {
+                    Log.w(TAG, "Stuck di Floor $floor > ${STUCK_TIMEOUT_MS / 1000}s -> Leave")
+                    hud("⚠ ET macet di Floor $floor -> keluar")
+                    leaveTower()
+                    return EndlessTowerResult(
+                        highestFloor = highestFloor,
+                        floorsCleared = (highestFloor - (startFloor ?: 1)).coerceAtLeast(0),
+                        angelingBought = angelingBought,
+                        deaths = deaths,
+                        hitBlocker = true,
+                        stopReason = "stuck_floor_$floor"
+                    )
+                }
+
+                when (state.roomType) {
+                    EtRoomType.BLESSING_MODAL -> {
+                        val row = chooseBlessingRow(state.rawTexts)
+                        val selectY = BLESSING_SELECT_YS[row.coerceIn(0, 2)]
+                        hud("🗼 F$floor: pilih Blessing #${row + 1}")
+                        Log.d(TAG, "Blessing of God -> pilih baris #${row + 1} (y=$selectY)")
+                        tap(BLESSING_SELECT_X, selectY)
+                        lastProgressMs = System.currentTimeMillis()
+                        delay(1500)
+                    }
+
+                    EtRoomType.DEATH_DIALOG -> {
+                        deaths++
+                        Log.w(TAG, "Mati di Floor $floor ($deaths/$maxDeaths)")
+                        hud("💀 ET mati ($deaths/$maxDeaths) di F$floor")
+                        if (deaths >= maxDeaths) {
+                            tapConfirmOrReturn(state.rawTexts)
+                            delay(2500)
+                            leaveTower()
+                            return EndlessTowerResult(
+                                highestFloor = highestFloor,
+                                floorsCleared = (highestFloor - (startFloor ?: 1)).coerceAtLeast(0),
+                                angelingBought = angelingBought,
+                                deaths = deaths,
+                                hitBlocker = true,
+                                stopReason = "max_deaths_reached"
+                            )
+                        }
+                        tapReviveIfPresent(state.rawTexts)
+                        delay(3000)
+                    }
+
+                    EtRoomType.REST_SHOP_FLOOR -> {
+                        if (shopVisitedFloor != floor) {
+                            hud("🗼 F$floor: belanja Angeling's Blessing...")
+                            val bought = handleMerchantShopFloor(state.blueCoins)
+                            angelingBought += bought
+                            shopVisitedFloor = floor
+                            lastProgressMs = System.currentTimeMillis()
+                        }
+                        hud("🗼 F$floor: jalan ke portal Timur...")
+                        walkToFloor21ExitPortal()
+                        delay(4500)
+                    }
+
+                    EtRoomType.CHOICE_TOTEM -> {
+                        hud("🗼 F$floor: pilih & hancurkan totem")
+                        handleChoiceTotemFloor()
+                        delay(2000)
+                    }
+
+                    EtRoomType.CHOICE_CHEST -> {
+                        hud("🗼 F$floor: menuju peti harta")
+                        handleChoiceChestFloor()
+                        delay(1500)
+                    }
+
+                    EtRoomType.BOSS_ACTIVE -> {
+                        hud("🗼 F$floor: lawan Boss MVP")
+                        if (bossEngagedFloor != floor) {
+                            ensureAutoFightOn()
+                            // Jalan Utara ~1.8 detik agar masuk jarak aggro Boss
+                            swipe(JOY_CX, JOY_CY, JOY_CX, JOY_CY - 0.16f, 1800L)
+                            delay(600)
+                            tap(TARGET_LOCK_X, TARGET_LOCK_Y)
+                            tap(ATTACK_BTN_X, ATTACK_BTN_Y)
+                            bossEngagedFloor = floor
+                        } else {
+                            // Nudge kecil jika boss belum ter-aggro
+                            swipe(JOY_CX, JOY_CY, JOY_CX, JOY_CY - 0.14f, 500L)
+                            tap(TARGET_LOCK_X, TARGET_LOCK_Y)
+                            tap(ATTACK_BTN_X, ATTACK_BTN_Y)
+                        }
+                        delay(3000)
+                    }
+
+                    EtRoomType.BOSS_PORTAL -> {
+                        hud("🗼 F$floor: masuk portal lanjut...")
+                        ensureAutoFightOff()
+                        val bmp = capture()
+                        val portal = bmp?.let { findColoredPortalCenter(it) }
+                        bmp?.recycle()
+                        if (portal != null) {
+                            val move = computePortalJoystickSwipe(portal.xFrac, portal.yFrac)
+                            if (move == null) {
+                                Log.d(TAG, "Tepat di pusat portal ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) -> tunggu 5.5s")
+                                delay(5500)
+                            } else {
+                                Log.d(TAG, "Geser ke portal ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) dur=${move.durationMs}ms")
+                                swipe(move.startX, move.startY, move.endX, move.endY, move.durationMs)
+                                delay(900)
+                            }
+                        } else {
+                            // Eksplorasi 4 kuadran arena (NE, NW, SE, SW) bila portal di luar layar
+                            val quadrants = listOf(
+                                0.08f to -0.14f,  // NE
+                                -0.08f to -0.14f, // NW
+                                0.08f to 0.14f,   // SE
+                                -0.08f to 0.14f   // SW
+                            )
+                            val (qx, qy) = quadrants[portalSearchIdx % quadrants.size]
+                            portalSearchIdx++
+                            swipe(JOY_CX, JOY_CY, JOY_CX + qx, JOY_CY + qy, 1200L)
+                            delay(1000)
+                        }
+                    }
+
+                    EtRoomType.NORMAL_MOB -> {
+                        hud("🗼 F$floor: Auto-Battle mob")
+                        ensureAutoFightOn()
+                        delay(3500)
+                    }
+
+                    EtRoomType.UNKNOWN -> {
+                        if (state.rawTexts.any { norm(it.text).contains("mapinfo") }) {
+                            Log.d(TAG, "Region Map masih terbuka -> tap X ($MAP_CLOSE_X,$MAP_CLOSE_Y)")
+                            tap(MAP_CLOSE_X, MAP_CLOSE_Y)
+                            delay(800)
+                        } else {
+                            delay(1500)
+                        }
+                    }
+                }
+            }
+        } finally {
+            try { closePanels() } catch (_: Throwable) {}
+            Log.d(TAG, "=== END EndlessTowerRunner (highest=$highestFloor, angeling=$angelingBought, deaths=$deaths) ===")
+        }
+
+        return EndlessTowerResult(
+            highestFloor = highestFloor,
+            floorsCleared = if (startFloor != null) (highestFloor - startFloor).coerceAtLeast(0) else 0,
+            angelingBought = angelingBought,
+            deaths = deaths,
+            hitBlocker = false,
+            stopReason = "stopped"
+        )
+    }
+
+    // ---- Navigasi Masuk & Pra-Syarat ----
+
+    private suspend fun navigateAndEnterTower(autoBuyKey: Boolean): Boolean {
+        closePanels()
+        for (attempt in 1..2) {
+            if (!isRunning()) return false
+            hud("🗼 buka Carnival -> Endless Tower ($attempt/2)")
+            if (!openCarnivalAndTapEndlessTower()) {
+                closePanels()
+                delay(1500)
+                continue
+            }
+            // Cek dialog Butterfly Wing jika di luar Byalan Island
+            delay(1500)
+            val hits = runOcrHits()
+            if (hits.any { norm(it.text).contains("butterfly") || norm(it.text).contains("teleport") }) {
+                tap(BW_CONFIRM_X, BW_CONFIRM_Y)
+                hud("🗼 teleport ke Byalan Island...")
+                delay(6000)
+                continue
+            }
+            break
+        }
+
+        // Tunggu tiba di NPC Endless Stone (maks 25 detik)
+        val deadline = System.currentTimeMillis() + 25_000L
+        var atStone = false
+        while (isRunning() && System.currentTimeMillis() < deadline) {
+            val hits = runOcrHits()
+            if (hits.any { norm(it.text).contains("endlessstone") || norm(it.text).contains("checkprogress") }) {
+                atStone = true
+                break
+            }
+            delay(1800)
+        }
+        if (!atStone) {
+            Log.w(TAG, "Tidak sampai di NPC Endless Stone")
+            return false
+        }
+
+        // Tap Enter -> pilih lantai awal -> tangani Auto-Party modal
+        tap(NPC_BTN_X, NPC_ENTER_Y)
+        delay(1200)
+        tap(FLOOR_1_BTN_X, FLOOR_1_BTN_Y)
+        delay(1200)
+
+        var hits = runOcrHits()
+        if (hits.any { norm(it.text).contains("formparty") || norm(it.text).contains("party") }) {
+            tap(PARTY_CONFIRM_X, PARTY_CONFIRM_Y)
+            delay(1200)
+            tap(PARTY_CLOSE_X, PARTY_CLOSE_Y)
+            delay(1000)
+            tap(FLOOR_1_BTN_X, FLOOR_1_BTN_Y)
+            delay(1500)
+            hits = runOcrHits()
+        }
+
+        // Cek apakah kekurangan Tower Key
+        if (hits.any { norm(it.text).contains("towerkey") || norm(it.text).contains("insufficient") }) {
+            if (!autoBuyKey) {
+                hud("⚠ Tower Key habis (auto-buy OFF)")
+                closePanels()
+                return false
+            }
+            hud("🗼 beli 1 Tower Key (50k Zeny)...")
+            if (!buyTowerKeyFromSundries()) return false
+            // Kembali tap Endless Stone -> Enter -> Floor 1
+            tap(NPC_BTN_X, NPC_ENTER_Y)
+            delay(1200)
+            tap(FLOOR_1_BTN_X, FLOOR_1_BTN_Y)
+            delay(2000)
+        }
+
+        // Tunggu loading masuk ke Floor 1
+        val loadDeadline = System.currentTimeMillis() + 15_000L
+        while (isRunning() && System.currentTimeMillis() < loadDeadline) {
+            if (readHudState().inTower) return true
+            delay(1500)
+        }
+        return readHudState().inTower
+    }
+
+    private suspend fun buyTowerKeyFromSundries(): Boolean {
+        closePanels()
+        // Geser sedikit ke kanan menuju NPC Vienna Lindra (Sundries Store) tepat di sebelah kanan tower
+        swipe(JOY_CX, JOY_CY, JOY_CX + 0.08f, JOY_CY, 900L)
+        delay(800)
+        tap(0.62f, 0.45f)
+        delay(1200)
+        tap(NPC_BTN_X, NPC_SUNDRIES_Y)
+        delay(1200)
+        tap(SUNDRIES_KEY_BUY_X, SUNDRIES_KEY_BUY_Y)
+        delay(800)
+        tap(MODAL_PURCHASE_X, MODAL_PURCHASE_Y)
+        delay(900)
+        tap(STORE_CLOSE_X, STORE_CLOSE_Y)
+        delay(800)
+        // Kembali ke kiri (Endless Stone)
+        swipe(JOY_CX, JOY_CY, JOY_CX - 0.08f, JOY_CY, 900L)
+        delay(800)
+        tap(0.45f, 0.45f)
+        delay(1200)
+        return true
+    }
+
+    private suspend fun openCarnivalAndTapEndlessTower(): Boolean {
+        // Pastikan toolbar kanan-atas terbuka lalu tap Carnival
+        tap(CARNIVAL_X, CARNIVAL_Y)
+        delay(1500)
+        var hits = runOcrHits()
+        if (!hits.any { norm(it.text).contains("carnival") || norm(it.text).contains("endlesstower") }) {
+            tap(TOOLBAR_TOGGLE_X, TOOLBAR_TOGGLE_Y)
+            delay(900)
+            tap(CARNIVAL_X, CARNIVAL_Y)
+            delay(1500)
+            hits = runOcrHits()
+        }
+        val etHit = hits.firstOrNull { norm(it.text).contains("endlesstower") }
+        if (etHit != null) {
+            tap(etHit.cxFrac, (etHit.cyFrac - 0.06f).coerceAtLeast(0.15f))
+        } else {
+            tap(ET_CARNIVAL_X, ET_CARNIVAL_Y)
+        }
+        delay(1200)
+        tap(GO_NOW_X, GO_NOW_Y)
+        return true
+    }
+
+    // ---- Handler Ruangan Khusus ----
+
+    private suspend fun handleMerchantShopFloor(hudBlueCoins: Int?): Int {
+        ensureAutoFightOff()
+        // Dari spawn Lantai 21, jalan maju-kanan agar NPC Louis (Mysterious Endless Merchant) tidak tertutup tombol Leave
+        swipe(JOY_CX, JOY_CY, JOY_CX + 0.055f, JOY_CY - 0.111f, 900L)
+        delay(800)
+        tap(MERCHANT_NPC_TAP_X, MERCHANT_NPC_TAP_Y)
+        delay(1500)
+        tap(NPC_BTN_X, NPC_MERCHANT_Y)
+        delay(1200)
+
+        val storeHits = runOcrHits()
+        val coins = parseBlueCoins(storeHits, inStorePanel = true) ?: hudBlueCoins ?: 0
+        val stacks = computeAngelingStacks(coins)
+        Log.d(TAG, "Mysterious Endless Merchant: coins=$coins -> beli $stacks stack Angeling's Blessing")
+        if (stacks <= 0) {
+            tap(STORE_CLOSE_X, STORE_CLOSE_Y)
+            delay(700)
+            return 0
+        }
+
+        // Scroll 2x ke paling bawah agar Angeling's Blessing selalu tampil di slot terbawah
+        swipe(STORE_SCROLL_X, STORE_SCROLL_START_Y, STORE_SCROLL_X, STORE_SCROLL_END_Y, 500L)
+        delay(500)
+        swipe(STORE_SCROLL_X, STORE_SCROLL_START_Y, STORE_SCROLL_X, STORE_SCROLL_END_Y, 500L)
+        delay(600)
+
+        tap(ANGELING_PRICE_X, ANGELING_PRICE_Y)
+        delay(800)
+        repeat((stacks - 1).coerceAtLeast(0)) {
+            tap(MODAL_PLUS_X, MODAL_PLUS_Y)
+            delay(250)
+        }
+        tap(MODAL_PURCHASE_X, MODAL_PURCHASE_Y)
+        delay(900)
+        tap(STORE_CLOSE_X, STORE_CLOSE_Y)
+        delay(800)
+        hud("🗼 beli ${stacks}x Angeling's Blessing (+${stacks * 5}% HP Regen)")
+        return stacks
+    }
+
+    private suspend fun walkToFloor21ExitPortal() {
+        // Gunakan Minimap Auto-Walk ke ujung Timur aula (tidak terpengaruh rotasi kamera!)
+        tap(MINIMAP_TAP_X, MINIMAP_TAP_Y)
+        delay(700)
+        tap(FLOOR21_MAP_EAST_X, FLOOR21_MAP_EAST_Y)
+        delay(500)
+        tap(MAP_CLOSE_X, MAP_CLOSE_Y)
+    }
+
+    private suspend fun handleChoiceTotemFloor() {
+        // Jalan Utara ke T-junction lalu pukul totem sebelah kiri
+        swipe(JOY_CX, JOY_CY, JOY_CX, JOY_CY - 0.16f, 1500L)
+        delay(500)
+        swipe(JOY_CX, JOY_CY, JOY_CX - 0.07f, JOY_CY - 0.05f, 700L)
+        delay(400)
+        tap(TARGET_LOCK_X, TARGET_LOCK_Y)
+        repeat(6) {
+            if (!isRunning()) return
+            tap(ATTACK_BTN_X, ATTACK_BTN_Y)
+            delay(350)
+        }
+    }
+
+    private suspend fun handleChoiceChestFloor() {
+        val bmp = capture()
+        val move = bmp?.let { computeMinimapRedDotMove(it) }
+        bmp?.recycle()
+        if (move != null) {
+            swipe(move.startX, move.startY, move.endX, move.endY, move.durationMs)
+            delay(600)
+        }
+        tap(TARGET_LOCK_X, TARGET_LOCK_Y)
+        repeat(4) {
+            if (!isRunning()) return
+            tap(ATTACK_BTN_X, ATTACK_BTN_Y)
+            delay(350)
+        }
+    }
+
+    private suspend fun leaveTower() {
+        tap(LEAVE_BTN_X, LEAVE_BTN_Y)
+        delay(1000)
+        val hits = runOcrHits()
+        val confirm = hits.firstOrNull { norm(it.text).contains("confirm") }
+        if (confirm != null) {
+            tap(confirm.cxFrac, confirm.cyFrac)
+            delay(2500)
+        }
+    }
+
+    private fun tapConfirmOrReturn(hits: List<OcrTextHit>) {
+        val btn = hits.firstOrNull { norm(it.text).contains("return") || norm(it.text).contains("confirm") }
+        if (btn != null) tap(btn.cxFrac, btn.cyFrac)
+    }
+
+    private fun tapReviveIfPresent(hits: List<OcrTextHit>) {
+        val btn = hits.firstOrNull { norm(it.text).contains("revive") || norm(it.text).contains("resurrect") }
+        if (btn != null) tap(btn.cxFrac, btn.cyFrac)
+    }
+
+    // ---- Pembacaan OCR ----
+
+    private fun readHudState(): EtHudState {
+        val hits = runOcrHits()
+        val floor = parseFloorNumber(hits)
+        val inTower = floor != null || isEndlessTowerBannerVisible(hits)
+        val roomType = classifyRoom(hits)
+        val coins = parseBlueCoins(hits, inStorePanel = false)
+        return EtHudState(
+            inTower = inTower,
+            floor = floor,
+            roomType = roomType,
+            blueCoins = coins,
+            rawTexts = hits
+        )
+    }
+
+    private fun runOcrHits(): List<OcrTextHit> {
+        val ocr = ocrProvider() ?: return emptyList()
+        val bmp = capture() ?: return emptyList()
+        val w = bmp.width.coerceAtLeast(1)
+        val h = bmp.height.coerceAtLeast(1)
+        return try {
+            val res = ocr.processImage(bmp, includeAllConfidenceScores = true)
+            val hits = ArrayList<OcrTextHit>(res.texts.size)
+            for (i in res.texts.indices) {
+                val b = res.boxes[i].boundingRect()
+                hits.add(
+                    OcrTextHit(
+                        text = res.texts[i],
+                        cxFrac = ((b.left + b.right) / 2f) / w.toFloat(),
+                        cyFrac = ((b.top + b.bottom) / 2f) / h.toFloat()
+                    )
+                )
+            }
+            hits
+        } catch (t: Throwable) {
+            Log.w(TAG, "OCR error: ${t.message}")
+            emptyList()
+        } finally {
+            bmp.recycle()
+        }
+    }
+}

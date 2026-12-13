@@ -10,6 +10,7 @@ enum class BotPhase(val badge: String) {
     DAILY_MISSION("🎯 DAILY"),
     GUILD_ORDERS("📜 GUILD"),
     COC_MISSION("🪙 COC"),
+    ENDLESS_TOWER("🗼 ET"),
     GARDENING("🌱 GARDEN"),
     HUNT_MONSTER("⚔ HUNT"),
     IDLE_WAIT("⏳ WAIT")

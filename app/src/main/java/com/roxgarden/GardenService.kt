@@ -70,6 +70,7 @@ import com.roxgarden.core.CocMerchantGroup
 import com.roxgarden.daily.CarnivalScanner
 import com.roxgarden.daily.CocMissionRunner
 import com.roxgarden.daily.DailyMissionRunner
+import com.roxgarden.daily.EndlessTowerRunner
 import com.roxgarden.daily.GuildOrderRunner
 import com.roxgarden.daily.OdinManager
 
@@ -340,6 +341,15 @@ class GardenService : AccessibilityService() {
                 ensureStartedForManualTask()
                 startCocMission(group, max)
             },
+            onEndlessTower = { target, maxDeaths, autoBuy ->
+                val cfg = BotConfig.load(this)
+                val t = target ?: cfg.etTargetFloor
+                val md = maxDeaths ?: cfg.etMaxDeaths
+                val ab = autoBuy ?: cfg.etAutoBuyKey
+                Log.d(TAG, "ENDLESS TOWER dipicu manual via broadcast (target=$t maxDeaths=$md autoBuy=$ab)")
+                ensureStartedForManualTask()
+                startEndlessTower(t, md, ab)
+            },
             onOdinTest = {
                 Log.d(TAG, "ODIN BURN dipicu manual via broadcast")
                 startOdinBurn()
@@ -445,6 +455,29 @@ class GardenService : AccessibilityService() {
         merchantGroup: CocMerchantGroup = BotConfig.load(this).cocMerchantGroup,
         maxOrders: Int = 10
     ) = jobCoordinator.startCocMission(merchantGroup, maxOrders)
+
+    // ── ENDLESS TOWER (fitur terpisah, bisa dibuang) ───────────────────────
+    private val endlessTowerRunner by lazy {
+        EndlessTowerRunner(
+            capture = { captureScreen() },
+            tap = { xFrac, yFrac -> performTap(xFrac * screenWidth, yFrac * screenHeight, "ET") },
+            swipe = { x1, y1, x2, y2, dur ->
+                performSwipe(x1 * screenWidth, y1 * screenHeight, x2 * screenWidth, y2 * screenHeight, dur)
+            },
+            ocrProvider = { ocrProcessor },
+            hud = { text -> hud(text) },
+            closePanels = { cityNavigator.closePanels() },
+            markActivity = { markGardenActivity() },
+            ensureAutoFightOn = { odinManager.ensureAutoFightOn() },
+            ensureAutoFightOff = { odinManager.ensureAutoFightOff() },
+            isRunning = { isRunning }
+        )
+    }
+    fun startEndlessTower(
+        targetFloor: Int = BotConfig.load(this).etTargetFloor,
+        maxDeaths: Int = BotConfig.load(this).etMaxDeaths,
+        autoBuyKey: Boolean = BotConfig.load(this).etAutoBuyKey
+    ) = jobCoordinator.startEndlessTower(targetFloor, maxDeaths, autoBuyKey)
 
     // ── ODIN CHECK & BURN (fitur terpisah, bisa dibuang) ──────────────────
     private val odinManager by lazy {
@@ -570,6 +603,7 @@ class GardenService : AccessibilityService() {
             dailyMissionRunner = dailyMissionRunner,
             guildOrderRunner = guildOrderRunner,
             cocMissionRunner = cocMissionRunner,
+            endlessTowerRunner = endlessTowerRunner,
             odinManager = odinManager,
             carnivalScanner = carnivalScanner,
             orchestrator = orchestrator,
@@ -605,8 +639,9 @@ class GardenService : AccessibilityService() {
         cancelOdin: Boolean = true,
         cancelHunt: Boolean = true,
         cancelGuildOrder: Boolean = true,
-        cancelCoc: Boolean = true
-    ) = jobCoordinator.cancelAllActiveWork(cancelOrchestrator, cancelDaily, cancelOdin, cancelHunt, cancelGuildOrder, cancelCoc)
+        cancelCoc: Boolean = true,
+        cancelEndlessTower: Boolean = true
+    ) = jobCoordinator.cancelAllActiveWork(cancelOrchestrator, cancelDaily, cancelOdin, cancelHunt, cancelGuildOrder, cancelCoc, cancelEndlessTower)
 
     fun startOdinBurn(
         staminaDeficit: Int? = null,
@@ -703,6 +738,7 @@ class GardenService : AccessibilityService() {
             onRunDaily = { triggerDailyFromFloating() },
             onRunGuildOrder = { triggerGuildOrderFromFloating() },
             onRunCoc = { triggerCocFromFloating() },
+            onRunEndlessTower = { triggerEndlessTowerFromFloating() },
             onToggleHud = { botHud?.toggle(); floatingControl?.refreshState() },
             onToggleWatch = { debugOverlay?.toggleWatch(); floatingControl?.refreshState() },
             onToggleDebug = { debugOverlay?.toggle(); floatingControl?.refreshState() },
@@ -878,6 +914,11 @@ class GardenService : AccessibilityService() {
     private fun triggerCocFromFloating() {
         ensureStartedForManualTask()
         startCocMission()
+    }
+
+    private fun triggerEndlessTowerFromFloating() {
+        ensureStartedForManualTask()
+        startEndlessTower()
     }
 
     /** Nyalakan bot — dipakai START manual dan auto-resume setelah proses dibunuh sistem. */
