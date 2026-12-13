@@ -234,7 +234,7 @@ class GardenService : AccessibilityService() {
                 catch (_: Throwable) { null }
             },
             hud = { text -> hud(text) },
-            checkCaptcha = { shot -> interceptCaptcha(shot) },
+            checkCaptcha = { shot -> captchaSolver.interceptCaptcha(shot) },
             isCaptchaActive = { isHandlingCaptcha },
             closePanels = { cityNavigator.closePanels() },
             markActivity = { markGardenActivity() },
@@ -433,7 +433,7 @@ class GardenService : AccessibilityService() {
                 catch (_: Throwable) { null }
             },
             hud = { text -> hud(text) },
-            checkCaptcha = { shot -> interceptCaptcha(shot) },
+            checkCaptcha = { shot -> captchaSolver.interceptCaptcha(shot) },
             isCaptchaActive = { isHandlingCaptcha },
             closePanels = { cityNavigator.closePanels() },
             markActivity = { markGardenActivity() },
@@ -937,84 +937,6 @@ class GardenService : AccessibilityService() {
 
     // Hint angka dari teks popup captcha (dibaca dari area status yang lebih luas)
     private var captchaStatusHint: String = ""
-
-    // Koordinat tombol Gardening (relatif)
-    private val GARDENING_BTN_X = 0.617f
-    private val GARDENING_BTN_Y = 0.447f
-    // Radius pencarian orb di sekitar titik kalibrasi (fraksi lebar layar). 0.05 ≈ 64px di 1280.
-    private val ORB_SEARCH_MARGIN = 0.05f
-
-    // Delay constants (ms) â€" mirip Python
-    private val DELAY_LOOP            = 3000L
-    private val DELAY_AFTER_TAP       = 100L    // cek cepat setelah tap — status gather langsung terbaca
-    // PERCOBAAN 2026-08-18: 5000 → 2500. Nilai 5000 dulu permintaan eksplisit user, tapi
-    // log MuMu menunjukkan siklus panen 11,8 dtk = cast ~6,8 dtk (dipaksakan game) + jeda ini
-    // 4,87 dtk — 41% waktu bot habis di konstanta yang KITA pilih. Banner "Obtained <item>"
-    // terbaca SEBELUM jeda ini mulai, jadi itemnya sudah di tangan saat bot masih menunggu.
-    // 20 siklus berturut-turut tanpa satu pun tap no-op → di 4,87 dtk tanaman pasti siap;
-    // yang belum diketahui adalah seberapa awal ia siap. Turunkan lalu hitung "tak bereaksi"
-    // di log: kalau tap mulai gagal, lantainya ketemu — noopTapStreak yang menahan tap.
-    // Percobaan ke-2: 2500 -> 1200. Di 2500 hasilnya 0 no-op dari 8 siklus, artinya lantainya
-    // belum tersentuh. Langkahnya sengaja tidak lebih agresif dari ini: tiap tap no-op
-    // membangunkan TAP_HOLD_MS (15 dtk), jadi menembak terlalu jauh ke bawah justru lebih
-    // lambat daripada nilai yang kekecilan sedikit.
-    private val DELAY_AFTER_GATHER    = 1200L
-
-    // JANGAN samakan dengan DELAY_AFTER_GATHER — dua hal yang berbeda, dan menyamakannya
-    // sudah pernah bikin regresi (2026-08-18, tertangkap oleh audit template-vs-OCR).
-    //
-    // DELAY_AFTER_GATHER dipakai SESUDAH batas cast terdeteksi: gather sudah pasti selesai,
-    // jeda ini murni untuk pickup. Konstanta di bawah dipakai saat OCR membaca status
-    // "Gathering" — di situ kita TIDAK tahu gather sudah berjalan berapa lama, jadi jedanya
-    // harus cukup untuk satu cast penuh. Dengan 1200 bot men-tap di tengah gather: 7 dari 20
-    // tap fast-path jadi no-op, dan siklus terlihat "cepat" padahal cuma berputar sia-sia.
-    private val DELAY_GATHERING_WAIT  = 5000L
-    private val DELAY_INSUFFICIENT    = 60_000L
-    private val DELAY_PLANT_NOT_READY = 300_000L
-    private val DELAY_CAPTCHA_TIMEOUT = 35_000L
-
-    /**
-     * Jeda pickup DIKURANGI biaya capture. Urutan sesudah jeda ini selalu: bangun → capture →
-     * cek orb → tap. Tanpa kompensasi, tap mendarat di DELAY_AFTER_GATHER + durasi capture,
-     * jadi jeda 5 detik yang diminta user sebenarnya berjalan ~5.6 detik di device.
-     *
-     * Hanya jalur ini yang dikompensasi. `delay(700)` di scheduleAfterTap TIDAK: di situ frame
-     * diambil pada awal eksekusi screencap, jadi frame-nya memang mendarat di ~700ms — menguranginya
-     * justru membuat pengecekan terlalu dini. Sisa tidur maturity sudah punya kompensasi sendiri.
-     *
-     * Lantai 60%: EMA yang melonjak (host emulator ngadat) tidak boleh mengkerutkan jeda sampai
-     * pickup belum selesai.
-     */
-    // JEDA PICKUP ADAPTIF (permintaan user: "banyak jeda terbuang karena gardening delay").
-    //
-    // DELAY_AFTER_GATHER sekarang cuma PLAFON dan titik mulai, bukan nilai tetap. Nilai
-    // sebenarnya dicari sendiri: tiap kali tap sesudah jeda ini BERHASIL, jedanya dipangkas
-    // sedikit; tiap kali GAGAL, dinaikkan lebih banyak. Ia akan mengendap tepat di atas
-    // batas aslinya dan bergoyang ~100ms di sekitarnya.
-    //
-    // Naik lebih besar daripada turun (300 vs 100) DISENGAJA: ongkos kedua arah tidak sama.
-    // Terlalu lambat cuma membuang ~100ms; terlalu cepat membuang satu putaran penuh
-    // (tap gagal + capture verifikasi + jadwal ulang 200ms), jadi mundurnya harus tegas.
-    //
-    // Batas ini beda tiap device dan bisa jadi beda tiap tanaman — itulah kenapa dicari
-    // sendiri alih-alih ditebak sekali lalu ditulis mati seperti sebelumnya.
-    @Volatile private var pickupLearned = DELAY_AFTER_GATHER
-    private val PICKUP_FLOOR_MS = 150L
-    private val PICKUP_SHAVE_MS = 100L
-    private val PICKUP_BACKOFF_MS = 300L
-
-    // Sampai kapan tap berikutnya dianggap PERCOBAAN pickup. Pakai tenggat, bukan boolean:
-    // kalau siklus berikutnya ternyata tidak jadi men-tap (mis. OCR membaca maturity),
-    // boolean akan tertinggal menyala dan no-op maturity yang asli salah dituduh sebagai
-    // percobaan pickup. Tenggat kedaluwarsa sendiri.
-    @Volatile private var pickupProbeUntil = 0L
-
-    private fun pickupDelay(): Long {
-        val cap = perf.ema(PerfStats.CAP)
-        if (cap <= 0L) return pickupLearned
-        return (pickupLearned - cap).coerceAtLeast(PICKUP_FLOOR_MS)
-    }
-    private val NUMPAD_TEMPLATE_THRESHOLD = 2500.0 // avgSAD max untuk template match valid
 
     // Debug overlay
     private var debugOverlay: DebugOverlayManager? = null
@@ -1634,7 +1556,7 @@ class GardenService : AccessibilityService() {
             sb.appendLine("Jalur tap: ${rootTouch.statusSummary(root, gameDisplayId)}")
             sb.appendLine("Timing per langkah:")
             sb.appendLine(perf.report())
-            sb.appendLine("  jeda pickup efektif=${pickupDelay()}ms (belajar ${pickupLearned}ms, plafon ${DELAY_AFTER_GATHER}ms)")
+            sb.appendLine(harvestRunner.pickupReportLine())
             val audit = perf.countersReport()
             if (audit.isNotEmpty()) {
                 sb.appendLine("Audit template vs OCR (fast-path):")
@@ -1654,401 +1576,58 @@ class GardenService : AccessibilityService() {
     // MAIN LOOP â€" flow mirip Python
     // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
 
-    private val gardenLoop: Runnable = object : Runnable {
-        override fun run() {
-            val loop: Runnable = this
-            val gen = loopGeneration
-            if (!isRunning || isHandlingCaptcha || gardenPaused) return
-
-            if (orchestrator.hasDayRolledOver()) {
-                Log.d(TAG, "Lewat reset harian 05:05 -> evaluasi ulang via BotOrchestrator")
-                carnivalScanner.invalidateCache()
-                launchOrchestratorDecide(isAlreadyAtGarden = true)
-                return
-            }
-
-            if (debugOverlay?.isShowing == true) {
-                handler.postDelayed(this, DELAY_LOOP)
-                return
-            }
-
-            if (!ocrReady || ocrProcessor == null) {
-                Log.d(TAG, "OCR belum ready")
-                handler.postDelayed(this, DELAY_LOOP)
-                return
-            }
-
-            // Cegah OCR concurrent â€" kalau iterasi sebelumnya masih jalan, tunggu.
-            if (ocrInProgress) {
-                Log.d(TAG, "OCR sebelumnya masih jalan, skip iterasi ini")
-                handler.postDelayed(this, DELAY_LOOP)
-                return
-            }
-            ocrInProgress = true
-
-            scope.launch {
-                // capture di background — captureScreen sekarang blocking (screenshot API latch)
-                val img = captureScreen()
-                // Waktu potret frame — patokan hitung ulang sisa tunggu (OCR+antrian memakan waktu;
-                // detik yang terbaca di layar mengacu ke saat INI, bukan saat cabang status jalan).
-                val capturedAt = System.currentTimeMillis()
-                if (img == null) {
-                    ocrInProgress = false
-                    captureFailStreak++
-                    Log.e(TAG, "captureScreen gagal, retry... (streak=$captureFailStreak)")
-                    if (captureFailStreak >= CAPTURE_DEAD_THRESHOLD && !captureDeadNotified) {
-                        captureDeadNotified = true
-                        notifyCaptureDead()
-                    }
-                    handler.post { handler.postDelayed(loop, DELAY_LOOP) }
-                    return@launch
-                }
-                // capture sukses → reset deteksi mati
-                if (captureFailStreak > 0) {
-                    captureFailStreak = 0
-                    captureDeadNotified = false
-                }
-                // TEMPLATE-FIRST (permintaan user): keberadaan captcha dicek via template Confirm
-                // (~30ms) SEBELUM OCR apa pun — OCR tinggal membaca isinya di handleCaptcha.
-                // Sebelum template pertama terbentuk ini no-op dan deteksi tetap via OCR status.
-                if (!isHandlingCaptcha && !gardenPaused && interceptCaptcha(img)) {
-                    ocrInProgress = false
-                    return@launch   // img milik handleCaptcha
-                }
-                // FAST-PATH satu siklus: habis maturity/pickup, tombol hampir pasti siap →
-                // template orb (~30ms) menggantikan OCR (~1-2s). Tidak match (popup/captcha
-                // menutupi, atau belum benar-benar siap) → jatuh ke OCR normal di bawah.
-                // Salah tap saat ternyata masih cooldown = no-op; siklus berikutnya SELALU
-                // full OCR, jadi salah tebak terkoreksi dalam satu putaran.
-                if (expectReadyNext) {
-                    expectReadyNext = false
-                    val tmpl = gardeningOrbTmpl
-                    if (tmpl != null && shouldGardenNow() && !isHandlingCaptcha && !gardenPaused &&
-                        (lastReadStamina == null || lastReadStamina!! > 50) &&
-                        System.currentTimeMillis() >= tapHoldUntil &&
-                        fastPathStreak < FAST_PATH_MAX_STREAK) {
-                        val center = gardeningCenter(img.width, img.height)
-                        val pos = findGardeningOrb(img, tmpl, center)
-                        if (pos != null) {
-                            ocrInProgress = false
-                            fastPathStreak++
-                            Log.d(TAG, "FAST-PATH: orb siap → tap tanpa OCR (streak=$fastPathStreak)")
-                            hud("⚡ tap Gardening (cepat)")
-                            markGardenActivity()
-                            markGardenTap()
-                            performTap(pos.first + (-8..8).random(), pos.second + (-8..8).random(), "Garden:fast_orb")
-                            scheduleAfterTap(loop)
-                            // AUDIT template vs OCR — frame yang SAMA dibaca OCR secara async.
-                            // img jadi milik auditFastPath; dia yang me-recycle.
-                            auditFastPath(img)
-                            return@launch
-                        }
-                    }
-                }
-                val state = try {
-                    perf.time(PerfStats.OCR) { analyzeScreen(img) }
-                } catch (t: Throwable) {
-                    Log.e(TAG, "analyzeScreen error: ${t.javaClass.simpleName}: ${t.message}")
-                    GameStatus(StatusType.NORMAL)
-                } finally {
-                    ocrInProgress = false
-                }
-                fastPathStreak = 0   // OCR penuh barusan jalan — rantai tanpa-OCR terputus
-                handler.post {
-                    // Dimensi disimpan dulu — img di-recycle untuk cegah kebocoran memori
-                    // (tiap iterasi loop bikin bitmap ~3.7MB; tanpa recycle → OOM/lowmemorykill).
-                    val imgW = img.width; val imgH = img.height
-                    // Guard race condition: analyzeScreen ini mungkin start sebelum
-                    // iterasi lain set isHandlingCaptcha=true. Tanpa guard, dua
-                    // handleCaptcha bisa jalan paralel â†’ OOM / service di-kill OS.
-                    if (gen != loopGeneration || !isRunning || isHandlingCaptcha || gardenPaused) {
-                        Log.d(TAG, "Hasil analyze diabaikan (generasi/captcha/pause berubah)")
-                        if (!img.isRecycled) img.recycle()
-                        return@post
-                    }
-                    // handleCaptcha butuh pixel img; GARDENING_READY juga (frame dipakai ulang utk
-                    // cari orb — hemat satu capture per tap). Cabang lain cukup dimensi → recycle.
-                    if (state.type != StatusType.CAPTCHA_PRESENT &&
-                        state.type != StatusType.GARDENING_READY && !img.isRecycled) img.recycle()
-                    // Status apa pun selain "buta" membuktikan karakter ADA di kebun → watchdog direset.
-                    // Status gardening SUNGGUHAN (bukan captcha) juga mereset counter gagal-captcha:
-                    // false positive sporadis tidak boleh MENUMPUK berhari-hari menuju hard-stop.
-                    // CAPTCHA_PRESENT sengaja TIDAK mereset — captcha asli yang gagal berulang
-                    // harus tetap bisa mencapai hard-stop 5×.
-                    when (state.type) {
-                        StatusType.NORMAL, StatusType.GAME_POPUP, StatusType.PANEL_STUCK, StatusType.TOP_TOOLBAR_OPEN, StatusType.CHARACTER_DEAD -> {}
-                        StatusType.CAPTCHA_PRESENT -> markGardenActivity()
-                        // GARDENING_READY TIDAK membuka tahanan tap: teks tombol selalu terbaca,
-                        // termasuk saat maturity — justru itu kasus yang dilawan noopTapStreak.
-                        StatusType.GARDENING_READY -> { markGardenActivity(); consecutiveFails = 0 }
-                        else -> {
-                            markGardenActivity(); consecutiveFails = 0
-                            // OCR memberi status definitif (maturity/gathering/stamina/period) —
-                            // sinyal no-op tap sudah terjelaskan → buka tahanan tap.
-                            noopTapStreak = 0; tapHoldUntil = 0L
-                        }
-                    }
-                    when (state.type) {
-                        StatusType.CAPTCHA_PRESENT -> {
-                            Log.d(TAG, "CAPTCHA terdeteksi via OCR")
-                            hud("🔢 CAPTCHA terdeteksi")
-                            isHandlingCaptcha = true
-                            handler.removeCallbacks(loop)
-                            handleCaptcha(img)
-                        }
-                        StatusType.INSUFFICIENT_STAMINA -> {
-                            // Stamina habis -> serahkan ke BotOrchestrator (isi via Odin, kerjakan Daily, atau tunggu).
-                            Log.d(TAG, "INSUFFICIENT_STAMINA -> evaluasi ulang via BotOrchestrator")
-                            launchOrchestratorDecide(isAlreadyAtGarden = true)
-                        }
-                        StatusType.PLANT_NOT_READY -> {
-                            if (!shouldGardenNow() &&
-                                BotConfig.load(this@GardenService).enableIdleHunt &&
-                                System.currentTimeMillis() >= huntCooldownUntilMs &&
-                                millisUntilNextWindow() >= BotOrchestrator.MIN_IDLE_HUNT_WINDOW_MS) {
-                                Log.d(TAG, "Luar window ${currentMode()} (${millisUntilNextWindow() / 1000}s) -> Hunt Monster sela")
-                                launchOrchestratorDecide(isAlreadyAtGarden = true)
-                                return@post
-                            }
-                            Log.d(TAG, "Plant not ready, tunggu ${DELAY_PLANT_NOT_READY}ms")
-                            hud("🌱 tanaman belum siap")
-                            handler.postDelayed(loop, DELAY_PLANT_NOT_READY)
-                        }
-                        StatusType.UNTIL_MATURITY -> {
-                            // Target matang ABSOLUT (dihitung dari saat capture, bukan saat cabang
-                            // ini jalan). Sisa tidur dihitung ulang TEPAT sebelum dipasang — menutup
-                            // dua kebocoran: (1) weather scan 60-90s di tengah cooldown → dulu tetap
-                            // tidur penuh dari hitungan basi; (2) biaya OCR+antrian + capture siklus
-                            // berikut → bangun 1.2s lebih awal supaya pembacaan mendarat pas matang.
-                            val ripeAtMs = capturedAt + state.seconds * 1000L
-                            Log.d(TAG, "Until Maturity: ${state.seconds}s (presisi, tanpa jitter)")
-                            hud("⏳ maturity ${state.seconds}s")
-                            // ── WEATHER SCAN + MULTI-PLANT NAV (fitur terpisah) ──
-                            if (weatherScanner.shouldScan()) {
-                                gardenPaused = true
-                                gardenAuxJob?.cancel()
-                                gardenAuxJob = scope.launch {
-                                    try {
-                                        reloadPlantSelection()
-                                        hud("🌦 scan cuaca...")
-                                        weatherScanner.scan()
-                                        val moved = planAndNavigate()
-                                        handler.post {
-                                            if (gen == loopGeneration && isRunning && !isHandlingCaptcha) {
-                                                if (moved) handler.postDelayed(loop, 6000)
-                                                else {
-                                                    expectReadyNext = true   // bangun → fast-path
-                                                    sleepUntilRipeWithSentinel(loop, ripeAtMs)
-                                                }
-                                            }
-                                        }
-                                    } finally {
-                                        gardenPaused = false
-                                    }
-                                }
-                            } else {
-                                // Forecast sudah ada — cek boost tanpa scan ulang
-                                gardenPaused = true
-                                gardenAuxJob?.cancel()
-                                gardenAuxJob = scope.launch {
-                                    try {
-                                        reloadPlantSelection()
-                                        val moved = planAndNavigate()
-                                        handler.post {
-                                            if (gen == loopGeneration && isRunning && !isHandlingCaptcha) {
-                                                if (moved) handler.postDelayed(loop, 6000)
-                                                else {
-                                                    expectReadyNext = true   // bangun → fast-path
-                                                    sleepUntilRipeWithSentinel(loop, ripeAtMs)
-                                                }
-                                            }
-                                        }
-                                    } finally { gardenPaused = false }
-                                }
-                            }
-                            // ──────────────────────────────────────────────────────────
-                        }
-                        StatusType.GAME_POPUP -> {
-                            // Popup "Welcome back to Midgard" dkk → tutup via tombol X (posisi tetap)
-                            val xX = imgW * 0.738f; val xY = imgH * 0.396f
-                            Log.d(TAG, "Popup game → tap X (${xX.toInt()},${xY.toInt()})")
-                            hud("✖ tutup popup game")
-                            performTap(xX, xY, "Garden:popup_x")
-                            handler.postDelayed(loop, 2500)
-                        }
-                        StatusType.TOP_TOOLBAR_OPEN -> {
-                            // Toolbar kanan atas (5 baris ikon event/toko) menutupi tombol/orb Gardening.
-                            // Tap tombol toggle (+/-) dengan jeda minimal 5 detik agar tidak toggle bolak-balik.
-                            val now = System.currentTimeMillis()
-                            if (now - lastToolbarCollapseMs >= 5_000L) {
-                                lastToolbarCollapseMs = now
-                                val tx = imgW * UiScreenGraph.TOP_TOOLBAR_TOGGLE_FX
-                                val ty = imgH * UiScreenGraph.TOP_TOOLBAR_TOGGLE_FY
-                                Log.w(TAG, "Toolbar kanan atas terbuka → tap toggle (${tx.toInt()},${ty.toInt()})")
-                                hud("🧹 tutup toolbar atas")
-                                performTap(tx, ty, "Garden:collapse_top_toolbar")
-                                handler.postDelayed(loop, 1800)
-                            } else {
-                                handler.postDelayed(loop, DELAY_LOOP)
-                            }
-                        }
-                        StatusType.CHARACTER_DEAD -> {
-                            Log.w(TAG, "Karakter mati → Resurrect lalu evaluasi ulang via BotOrchestrator")
-                            hud("💀 mati → Resurrect")
-                            gardenPaused = true
-                            handler.removeCallbacks(loop)
-                            gardenAuxJob?.cancel()
-                            gardenAuxJob = scope.launch {
-                                try {
-                                    cityNavigator.closePanels()
-                                } finally {
-                                    gardenPaused = false
-                                }
-                                if (gen == loopGeneration && isRunning) {
-                                    // Setelah respawn di kota (Save Point), karakter bukan lagi di kebun.
-                                    launchOrchestratorDecide(isAlreadyAtGarden = false)
-                                }
-                            }
-                        }
-                        StatusType.PANEL_STUCK -> {
-                            // Pemulihan: closePanels() cuma menekan Back kalau panel TERBUKTI terbuka,
-                            // jadi aman — tidak akan memunculkan dialog "Leave game?".
-                            Log.w(TAG, "Panel nyangkut → coba tutup (recovery)")
-                            hud("🧹 tutup panel nyangkut")
-                            gardenPaused = true
-                            handler.removeCallbacks(loop)
-                            gardenAuxJob?.cancel()
-                            gardenAuxJob = scope.launch {
-                                try {
-                                    cityNavigator.closePanels()
-                                } finally {
-                                    gardenPaused = false
-                                    if (gen == loopGeneration && isRunning) {
-                                        handler.post { if (gen == loopGeneration && isRunning) handler.postDelayed(loop, 3000) }
-                                    }
-                                }
-                            }
-                        }
-                        StatusType.GATHERING -> {
-                            Log.d(TAG, "Gathering, tunggu ${DELAY_GATHERING_WAIT}ms")
-                            // Pakai DELAY_GATHERING_WAIT, BUKAN pickupDelay(): posisi kita di
-                            // tengah gather yang entah sudah sejauh mana, bukan sesudahnya.
-                            hud("🌾 gathering → tunggu ${DELAY_GATHERING_WAIT / 1000.0}s")
-                            expectReadyNext = true   // habis gather, tombol biasanya langsung siap → fast-path
-                            handler.postDelayed(loop, DELAY_GATHERING_WAIT)
-                        }
-                        StatusType.GARDENING_READY -> {
-                            if (!shouldGardenNow()) {
-                                if (!img.isRecycled) img.recycle()
-                                val waitFull = millisUntilNextWindow()
-                                if (BotConfig.load(this@GardenService).enableIdleHunt &&
-                                    System.currentTimeMillis() >= huntCooldownUntilMs &&
-                                    waitFull >= BotOrchestrator.MIN_IDLE_HUNT_WINDOW_MS) {
-                                    Log.d(TAG, "Luar window ${currentMode()} (${waitFull / 1000}s) -> Hunt Monster sela")
-                                    launchOrchestratorDecide(isAlreadyAtGarden = true)
-                                    return@post
-                                }
-                                val wait = waitFull.coerceAtMost(120_000L)
-                                Log.d(TAG, "Mode=${currentMode()}, di luar window — tunggu ${wait / 1000}s")
-                                hud("⏸ luar window ${currentMode()} — ${wait / 1000}s")
-                                handler.postDelayed(loop, wait)
-                                return@post
-                            }
-                            // OCR baca "Gardening" BUKAN bukti tanaman siap — teks tombol selalu
-                            // ada, termasuk saat maturity. Kalau tap barusan terbukti tak bereaksi
-                            // (noopTapStreak ≥2), tahan dulu: tunggu hold habis lalu satu probe.
-                            if (System.currentTimeMillis() < tapHoldUntil) {
-                                if (!img.isRecycled) img.recycle()
-                                Log.d(TAG, "Tahan tap (no-op streak=$noopTapStreak) — anggap maturity, OCR terus mencoba")
-                                hud("🔒 maturity (via tombol) — tunggu")
-                                handler.postDelayed(loop, 3000)
-                                return@post
-                            }
-                            Log.d(TAG, "Tombol Gardening terlihat, tap (template)")
-                            hud("✋ tap Gardening")
-                            gardenAuxJob?.cancel()
-                            gardenAuxJob = scope.launch {
-                                // Pakai ulang frame analisis — tombol Gardening statis, frame umur
-                                // ~1-2s masih valid; hemat satu root screencap (~0.5-1s) per tap.
-                                try { tapGardeningByTemplate(img) }
-                                finally { if (!img.isRecycled) img.recycle() }
-                                runAfterTap(loop, gen)
-                            }
-                        }
-                        StatusType.NORMAL -> {
-                            // Buta terlalu lama padahal jam gardening (atau sedang butuh drain Odin) → karakter nyangkut.
-                            if ((shouldGardenNow() || odinDrainPending) && gardenStuckTooLong()) {
-                                hud("🚨 nyangkut → navigasi ulang")
-                                recoverStuckNavigation(loop)
-                                return@post
-                            }
-                            // Buta tepat setelah tap = transisi animasi (jalan ke petak / gather
-                            // baru mulai) → cek ulang CEPAT, jangan buang 3 detik penuh.
-                            val sinceTap = System.currentTimeMillis() - lastGardenTapMs
-                            if (sinceTap < 8000) {
-                                Log.d(TAG, "Tidak ada teks (${sinceTap}ms setelah tap) → retry cepat")
-                                hud("👁 transisi, cek cepat...")
-                                handler.postDelayed(loop, 1200)
-                            } else {
-                                // PENYELAMAT TEMPLATE. OCR gagal MENGKLASIFIKASI, tapi itu
-                                // sama sekali bukan bukti tombolnya tidak ada.
-                                //
-                                // Terukur di device (21:20-21:33): panel menu kanan terbuka
-                                // menindih area teks, OCR membaca 'Pack Battle Reward
-                                // Collection...' di SETIAP siklus dan tak pernah bisa
-                                // menyimpulkan apa pun — padahal orb-nya terlihat jelas dan
-                                // petaknya siap panen. Selama 10 menit bot tetap jalan, karena
-                                // rantai panen memasang expectReadyNext dan fast-path yang
-                                // memakai orb. Satu captcha memutus rantai itu, dan sesudahnya
-                                // SATU-SATUNYA jalan kembali adalah OCR — yang di layar ini
-                                // buta permanen. Hasilnya diam 3 menit tanpa satu pun findOrb()
-                                // dipanggil.
-                                //
-                                // Jadi cabang ini bukan optimasi, melainkan pemulihan: begitu
-                                // OCR menyerah, template (~24ms) jadi pendapat kedua. Tanpa
-                                // ini, kebutaan OCR bersifat menyerap — sekali masuk, tidak
-                                // ada yang mengeluarkan.
-                                Log.d(TAG, "Tidak ada teks dikenali → coba template orb (penyelamat)")
-                                hud("\ud83d\udc41 teks buntu \u2192 cek orb")
-                                if (!shouldGardenNow() || System.currentTimeMillis() < tapHoldUntil) {
-                                    // Di luar window, atau tap sedang ditahan karena maturity:
-                                    // jangan dipaksa. Penyelamat ini melawan KEBUTAAN, bukan
-                                    // melawan penilaian yang sudah benar.
-                                    handler.postDelayed(loop, DELAY_LOOP)
-                                } else {
-                                    gardenAuxJob?.cancel()
-                                    gardenAuxJob = scope.launch {
-                                        val s2 = captureScreen()
-                                        val pos = if (s2 == null) null else
-                                            withContext(Dispatchers.Default) { findOrb(s2) }
-                                        if (pos != null && gen == loopGeneration && isRunning && !gardenPaused && !isHandlingCaptcha) {
-                                            Log.d(TAG, "penyelamat: orb terlihat walau OCR buntu → tap (${pos.first.toInt()},${pos.second.toInt()})")
-                                            hud("\u270b orb terlihat (OCR buntu) → tap")
-                                            s2?.recycle()
-                                            markGardenTap()
-                                            performTap(pos.first, pos.second, "Garden:ready_orb")
-                                            runAfterTap(loop, gen)
-                                        } else {
-                                            s2?.recycle()
-                                            if (gen == loopGeneration && isRunning) {
-                                                handler.post { if (gen == loopGeneration && isRunning) handler.postDelayed(loop, DELAY_LOOP) }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    private val harvestRunner: HarvestRunner by lazy {
+        HarvestRunner(
+            context = this,
+            scope = scope,
+            handler = handler,
+            perf = perf,
+            orchestrator = orchestrator,
+            carnivalScanner = carnivalScanner,
+            weatherScanner = weatherScanner,
+            cityNavigator = cityNavigator,
+            screenAnalyzer = screenAnalyzer,
+            captchaSolver = captchaSolver,
+            isRunning = { isRunning },
+            isHandlingCaptcha = { isHandlingCaptcha },
+            setHandlingCaptcha = { isHandlingCaptcha = it },
+            isGardenPaused = { gardenPaused },
+            setGardenPaused = { gardenPaused = it },
+            isOcrReady = { ocrReady && ocrProcessor != null },
+            isOcrInProgress = { ocrInProgress },
+            setOcrInProgress = { ocrInProgress = it },
+            isDebugOverlayShowing = { debugOverlay?.isShowing == true },
+            getLoopGeneration = { loopGeneration },
+            setAuxJob = { gardenAuxJob = it },
+            cancelAuxJob = { gardenAuxJob?.cancel(); gardenAuxJob = null },
+            getCaptureFailStreak = { captureFailStreak },
+            setCaptureFailStreak = { captureFailStreak = it },
+            isCaptureDeadNotified = { captureDeadNotified },
+            setCaptureDeadNotified = { captureDeadNotified = it },
+            onNotifyCaptureDead = { notifyCaptureDead() },
+            getLastReadStamina = { lastReadStamina },
+            getHuntCooldownUntilMs = { huntCooldownUntilMs },
+            isOdinDrainPending = { odinDrainPending },
+            onResetConsecutiveFails = { consecutiveFails = 0 },
+            onMarkGardenActivity = { markGardenActivity() },
+            isGardenStuckTooLong = { gardenStuckTooLong() },
+            onRecoverStuckNavigation = { loop -> recoverStuckNavigation(loop) },
+            onLaunchOrchestratorDecide = { atGarden -> launchOrchestratorDecide(isAlreadyAtGarden = atGarden) },
+            onReloadPlantSelection = { reloadPlantSelection() },
+            onPlanAndNavigate = { planAndNavigate() },
+            captureScreen = { captureScreen() },
+            performTap = { x, y, src -> performTap(x, y, src) },
+            onHud = { text -> hud(text) }
+        )
     }
+
+    private val gardenLoop: Runnable get() = harvestRunner.loop
 
     // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
     // REGION HELPERS â€" koordinat dari DebugOverlayManager (live, auto-saved)
     // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
 
-    private val screenAnalyzer by lazy {
+    private val screenAnalyzer: GardenScreenAnalyzer by lazy {
         GardenScreenAnalyzer(
             context = this,
             scope = scope,
@@ -2059,7 +1638,7 @@ class GardenService : AccessibilityService() {
             looksLikeCaptcha = { t -> looksLikeCaptcha(t) },
             onCaptchaStatusHint = { h -> captchaStatusHint = h },
             onInvalidateRootDisplay = { screenCapturer.invalidateRootDisplay() },
-            getNoopTapStreak = { noopTapStreak },
+            getNoopTapStreak = { harvestRunner.noopTapStreak },
             isOdinDrainPending = { odinDrainPending },
             getLastReadStamina = { lastReadStamina },
             getLastStaminaHudCheckMs = { lastStaminaHudCheckMs },
@@ -2070,260 +1649,15 @@ class GardenService : AccessibilityService() {
         )
     }
 
-    private fun auditFastPath(shot: Bitmap) = screenAnalyzer.auditFastPath(shot)
     private fun regionPx(id: String, bitmap: Bitmap): IntArray? = screenAnalyzer.regionPx(id, bitmap)
-    private fun gardeningCenter(screenW: Int, screenH: Int): Pair<Float, Float> = screenAnalyzer.gardeningCenter(screenW, screenH)
     private fun currentMode(): GardeningMode = screenAnalyzer.currentMode()
     private fun shouldGardenNow(): Boolean = screenAnalyzer.shouldGardenNow()
     private fun millisUntilNextWindow(): Long = screenAnalyzer.millisUntilNextWindow()
-    private fun analyzeScreen(bitmap: Bitmap, readOnly: Boolean = false): GardenScreenAnalyzer.GameStatus = screenAnalyzer.analyzeScreen(bitmap, readOnly)
-    private fun readCenterBand(bitmap: Bitmap): String = screenAnalyzer.readCenterBand(bitmap)
-    private fun isObtainedToast(lower: String): Boolean = GardenScreenAnalyzer.isObtainedToast(lower)
-    private fun isNoGardenToast(lower: String): Boolean = GardenScreenAnalyzer.isNoGardenToast(lower)
     private fun ocrRegion(processor: OcrProcessor, bitmap: Bitmap, regionId: String): String = screenAnalyzer.ocrRegion(processor, bitmap, regionId)
     private fun ocrGardeningArea(processor: OcrProcessor, bitmap: Bitmap): String = screenAnalyzer.ocrGardeningArea(processor, bitmap)
-    private fun findOrb(shot: Bitmap): Pair<Float, Float>? = screenAnalyzer.findOrb(shot)
-    private fun findGardeningOrb(screen: Bitmap, tmpl: Bitmap, center: Pair<Float, Float>): Pair<Float, Float>? = screenAnalyzer.findGardeningOrb(screen, tmpl, center)
     private fun findTemplateNear(screen: Bitmap, tmpl: Bitmap, center: Pair<Float, Float>, margin: Int, threshold: Double, tag: String): Pair<Float, Float>? =
         screenAnalyzer.findTemplateNear(screen, tmpl, center, margin, threshold, tag)
-    private val gardeningOrbTmpl: Bitmap? get() = screenAnalyzer.gardeningOrbTmpl
-
-    @Volatile private var lastToolbarCollapseMs = 0L
-
-    // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-    // CAPTCHA POPUP CHECK (dipakai tapConfirmUntilDone untuk verifikasi popup hilang)
-    // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-
     private fun looksLikeCaptcha(text: String): Boolean = captchaSolver.looksLikeCaptchaText(text)
-    private fun confirmTemplate(): Bitmap? = captchaSolver.confirmTemplate()
-    private fun detectCaptchaPopup(bitmap: Bitmap): Boolean = captchaSolver.detectCaptchaPopup(bitmap)
-    private fun detectCaptchaWide(bitmap: Bitmap): Boolean = captchaSolver.detectCaptchaWide(bitmap)
-    private fun interceptCaptcha(shot: Bitmap, forceOcr: Boolean = false): Boolean = captchaSolver.interceptCaptcha(shot, forceOcr)
-    private fun handleCaptcha(bitmap: Bitmap) = captchaSolver.handleCaptcha(bitmap)
-
-    // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-    // TAP HELPERS
-    // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-
-    // Kapan terakhir tombol Gardening di-tap — dipakai utk retry cepat saat layar tak terbaca
-    // sesaat setelah tap (animasi jalan/gather baru mulai, teks belum stabil).
-    @Volatile private var lastGardenTapMs = 0L
-
-    /**
-     * Catat tap panen + ukur panjang siklus (tap → tap berikutnya). Semua jalur tap Gardening
-     * lewat sini supaya "cycle" di HUD benar-benar mewakili ritme panen.
-     */
-    private fun markGardenTap() {
-        val now = System.currentTimeMillis()
-        val prev = lastGardenTapMs
-        // >90 detik = bukan siklus panen beruntun (maturity panjang, navigasi kota, captcha di
-        // tengah) — jangan cemari EMA yang justru dipakai membaca ritme panen normal.
-        if (prev > 0) {
-            val d = now - prev
-            if (d in 1_000L..90_000L) perf.record(PerfStats.CYCLE, d)
-        }
-        lastGardenTapMs = now
-    }
-
-    // FAST-PATH: siklus TEPAT setelah tidur maturity / jeda pickup selesai — tombol hampir pasti
-    // siap, tak perlu bayar OCR (~1-2s) untuk memastikannya. Template orb (~30ms) cukup.
-    @Volatile private var expectReadyNext = false
-
-    // ── SINYAL MATURITY VIA TOMBOL (usulan user) ─────────────────────────────
-    // Tap yang TIDAK membuat tombol hilang = tanaman belum bisa dipanen (maturity/cooldown).
-    // Sinyal ini bebas-lokasi & bebas-OCR — penting: di lokasi tertentu (Underwater Cave) bar
-    // "Until Maturity" tak terbaca OCR tapi teks tombol "Gardening" terbaca terus → bot pernah
-    // spam tap 3+× sepanjang maturity. Dua no-op beruntun (satu bisa gesture nyasar/lag) →
-    // tahan semua tap TAP_HOLD_MS; OCR tetap jalan tiap siklus, jadi begitu bar kebaca jalur
-    // tidur presisi mengambil alih. Hold kedaluwarsa → satu tap "probe" menguji lagi.
-    // Kenapa tidak langsung tidur 60s: durasi maturity variabel (weather boost mempersingkat).
-    private val NOOP_TAP_THRESHOLD = 2
-    private val TAP_HOLD_MS = 15_000L
-    @Volatile private var noopTapStreak = 0
-    @Volatile private var tapHoldUntil = 0L
-
-    // Anti siklus-phantom: fast-path (tap tanpa OCR) maks 3 rantai beruntun — rantai ke-4 wajib
-    // OCR penuh. Jaring terakhir kalau toast no-op lolos dari semua cek (lihat scheduleAfterTap:
-    // toast yang menutupi tombol membuat rantai panen palsu yang tak pernah menyentuh OCR).
-    private val FAST_PATH_MAX_STREAK = 3
-    @Volatile private var fastPathStreak = 0
-
-    private fun tapGardening(screenW: Int, screenH: Int) {
-        val (cx, cy) = gardeningCenter(screenW, screenH)
-        val x = cx + (-8..8).random()
-        val y = cy + (-8..8).random()
-        markGardenTap()
-        performTap(x, y, "Garden:btn")
-        Log.d(TAG, "Tap Gardening ($x, $y)")
-    }
-
-    private fun sleepUntilRipeWithSentinel(loop: Runnable, ripeAtMs: Long) {
-        val gen = loopGeneration
-        gardenAuxJob?.cancel()
-        gardenAuxJob = scope.launch {
-            var tick = 0
-            while (true) {
-                val remain = ripeAtMs - System.currentTimeMillis() - 1200L
-                if (remain <= 300L) break
-                kotlinx.coroutines.delay(minOf(remain, 3000L).coerceAtLeast(300L))
-                if (gen != loopGeneration || !isRunning || isHandlingCaptcha || gardenPaused) return@launch
-                if (ripeAtMs - System.currentTimeMillis() - 1200L > 300L) {
-                    tick++
-                    // Template tiap tick (~30ms); OCR sbg detektor hanya sebelum template ada
-                    // (tiap 2 tick ~6s) — sesudahnya jaring tipis tiap 4 tick (~12s).
-                    val s = captureScreen() ?: continue
-                    val ocrEvery = if (confirmTemplate() != null) 4 else 2
-                    if (interceptCaptcha(s, forceOcr = tick % ocrEvery == 0)) return@launch   // s milik handleCaptcha
-                    s.recycle()
-                }
-            }
-            if (gen == loopGeneration && isRunning && !isHandlingCaptcha && !gardenPaused) {
-                handler.post {
-                    if (gen != loopGeneration || !isRunning || isHandlingCaptcha || gardenPaused) return@post
-                    handler.removeCallbacks(loop)   // hindari chain loop ganda dari broadcast/pause
-                    handler.postDelayed(loop, 300L)
-                }
-            }
-        }
-    }
-
-    // Kadens poll adaptif (lihat loop pelacakan di bawah).
-    private val POLL_COARSE_MS = 800L      // durasi cast belum dipelajari: kadens lama
-    private val POLL_NEAR_MS = 300L        // dekat batas cast: rapat, supaya batasnya tajam
-    private val POLL_BLIND_MAX_MS = 2000L  // jauh dari batas: tidur, tapi jendela buta ≤2 detik
-    // Sebelum ambang ini, banner "Obtained" yang terbaca kemungkinan dari sumber lain (drop,
-    // quest) dan TIDAK boleh memotong cast yang masih berjalan. Dipakai saat durasi cast belum
-    // dipelajari; sesudahnya castFloor yang jadi ambang.
-    private val OBTAINED_MIN_ELAPSED_MS = 1500L
-
-    private fun scheduleAfterTap(loop: Runnable) {
-        val gen = loopGeneration
-        gardenAuxJob?.cancel()
-        gardenAuxJob = scope.launch { runAfterTap(loop, gen) }
-    }
-
-    private suspend fun runAfterTap(loop: Runnable, gen: Long) {
-            // Patokan durasi cast diukur dari SINI — dipanggil tepat setelah performTap.
-            val tapAt = System.currentTimeMillis()
-            kotlinx.coroutines.delay(700)
-            if (gen != loopGeneration || isHandlingCaptcha || gardenPaused || !isRunning) return
-            val shot = captureScreen()
-            var gone = false
-            if (shot != null) {
-                gone = findOrb(shot) == null
-                if (gone && interceptCaptcha(shot, forceOcr = confirmTemplate() == null)) return   // shot milik handleCaptcha
-                if (gone) {
-                    val band = readCenterBand(shot)
-                    if (isNoGardenToast(band)) {
-                        Log.d(TAG, "toast no-op: '$band' → BUKAN gathering")
-                        noopTapStreak++
-                        if (noopTapStreak >= NOOP_TAP_THRESHOLD) {
-                            tapHoldUntil = System.currentTimeMillis() + TAP_HOLD_MS
-                            hud("🔒 toast 'belum siap' ${noopTapStreak}× → tahan tap ${TAP_HOLD_MS / 1000}s")
-                        } else {
-                            hud("🚫 toast: tanaman belum siap (bukan gathering)")
-                        }
-                        shot.recycle()
-                        if (gen == loopGeneration && isRunning) handler.post { if (gen == loopGeneration && isRunning) handler.postDelayed(loop, 200) }
-                        return
-                    }
-                }
-                shot.recycle()
-            }
-            if (!gone) {
-                val probing = System.currentTimeMillis() < pickupProbeUntil
-                pickupProbeUntil = 0L
-                if (shot != null && probing) {
-                    pickupLearned = (pickupLearned + PICKUP_BACKOFF_MS).coerceAtMost(DELAY_AFTER_GATHER)
-                    Log.d(TAG, "pickup kecepatan -> naikkan jeda ke ${pickupLearned}ms")
-                    hud("\u23F1 pickup naik \u2192 ${pickupLearned}ms")
-                } else if (shot != null) {
-                    noopTapStreak++
-                    if (noopTapStreak >= NOOP_TAP_THRESHOLD) {
-                        tapHoldUntil = System.currentTimeMillis() + TAP_HOLD_MS
-                        Log.w(TAG, "tap tak bereaksi ${noopTapStreak}× → anggap maturity, tahan tap ${TAP_HOLD_MS}ms")
-                        hud("🔒 tombol tak bereaksi ${noopTapStreak}× → anggap maturity, tahan tap ${TAP_HOLD_MS / 1000}s")
-                    }
-                }
-                if (gen == loopGeneration && isRunning) handler.post { if (gen == loopGeneration && isRunning) handler.postDelayed(loop, 200) }
-                return
-            }
-            noopTapStreak = 0
-            tapHoldUntil = 0L
-            if (System.currentTimeMillis() < pickupProbeUntil &&
-                pickupLearned > PICKUP_FLOOR_MS) {
-                pickupLearned = (pickupLearned - PICKUP_SHAVE_MS).coerceAtLeast(PICKUP_FLOOR_MS)
-                Log.d(TAG, "pickup ${pickupLearned + PICKUP_SHAVE_MS}ms berhasil -> coba ${pickupLearned}ms")
-            }
-            pickupProbeUntil = 0L
-            hud("🌾 gathering (tombol hilang)")
-            Log.d(TAG, "verifikasi tap: tombol hilang → lacak sampai muncul lagi")
-            markGardenActivity()
-            val start = System.currentTimeMillis()
-            var reappeared = false
-            var poll = 0
-            val castFloor = if (perf.samples(PerfStats.CAST) >= 3) perf.min(PerfStats.CAST) else 0L
-            val obtainedAfterMs =
-                if (castFloor > 0) maxOf(castFloor - 500, 1000L) else OBTAINED_MIN_ELAPSED_MS
-            var occludedByBanner = false
-            while (System.currentTimeMillis() - start < 15_000) {
-                val wait = if (castFloor <= 0) POLL_COARSE_MS else {
-                    val untilBoundary = castFloor - 500 - (System.currentTimeMillis() - tapAt)
-                    if (untilBoundary > POLL_NEAR_MS) minOf(untilBoundary, POLL_BLIND_MAX_MS)
-                    else POLL_NEAR_MS
-                }
-                kotlinx.coroutines.delay(wait)
-                if (gen != loopGeneration || isHandlingCaptcha || gardenPaused || !isRunning) return
-                val s = captureScreen() ?: continue
-                poll++
-                val found = findOrb(s) != null
-                if (found) { s.recycle(); reappeared = true; break }
-                if (System.currentTimeMillis() - tapAt >= obtainedAfterMs &&
-                    isObtainedToast(readCenterBand(s))) {
-                    Log.d(TAG, "banner 'Obtained' terbaca → panen selesai walau orb tertutup")
-                    s.recycle(); reappeared = true; occludedByBanner = true; break
-                }
-                val ocrEvery = if (confirmTemplate() != null) 6 else 2
-                if (interceptCaptcha(s, forceOcr = poll % ocrEvery == 0)) return   // s milik handleCaptcha
-                s.recycle()
-            }
-            if (gen != loopGeneration || !isRunning || isHandlingCaptcha || gardenPaused) return
-            if (reappeared) {
-                val castMs = System.currentTimeMillis() - tapAt
-                if (castMs in 500L..15_000L) perf.record(PerfStats.CAST, castMs)
-                val pickup = pickupDelay()
-                Log.d(TAG, "cast ${castMs}ms (${if (occludedByBanner) "via banner" else "via orb"})" +
-                    " → pickup ${pickup}ms (belajar ${pickupLearned}ms, plafon ${DELAY_AFTER_GATHER}ms)")
-                hud(if (occludedByBanner) "📦 banner panen ${castMs / 1000.0}s → pickup ${pickup / 1000.0}s"
-                    else "✅ cast ${castMs / 1000.0}s → pickup ${pickup / 1000.0}s")
-                markGardenActivity()
-                expectReadyNext = true
-                pickupProbeUntil = System.currentTimeMillis() + pickup + 3000
-                handler.post { if (gen == loopGeneration && isRunning) handler.postDelayed(loop, pickup) }
-            } else {
-                Log.w(TAG, "tombol tak muncul lagi setelah 15s — mungkin popup/captcha → jalur OCR")
-                handler.post { if (gen == loopGeneration && isRunning) handler.postDelayed(loop, 200) }
-            }
-    }
-
-    /** Tap tombol Gardening pakai frame yang SUDAH ada (dari analyzeScreen) — caller yang recycle. */
-    private suspend fun tapGardeningByTemplate(screen: Bitmap) {
-        val tmpl = gardeningOrbTmpl
-        if (tmpl == null) { tapGardening(screen.width, screen.height); return }
-        val center = gardeningCenter(screen.width, screen.height)
-        val pos = withContext(Dispatchers.Default) { findGardeningOrb(screen, tmpl, center) }
-        if (pos != null) {
-            val x = pos.first + (-8..8).random()
-            val y = pos.second + (-8..8).random()
-            Log.d(TAG, "Gardening orb match → tap ($x, $y)")
-            markGardenTap()
-            performTap(x, y, "Garden:loc_btn")
-        } else {
-            Log.d(TAG, "Gardening orb tidak match → fallback koordinat kalibrasi")
-            tapGardening(screen.width, screen.height)
-        }
-    }
-
     private fun performTap(x: Float, y: Float, source: String = "unknown") =
         touchDispatcher.performTap(x, y, source)
 
