@@ -3,6 +3,7 @@ package com.roxgarden.garden
 import android.graphics.Bitmap
 import android.util.Log
 import com.roxgarden.ocr.OcrProcessor
+import com.roxgarden.ocr.OcrResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -1116,47 +1117,18 @@ class CityNavigator(
         repeat(5) { attempt ->
             val ocr = ocrProvider() ?: return
             val shot = captureRetry() ?: return
-            val w = shot.width.toFloat()
-            val h = shot.height.toFloat()
-            val texts = try {
-                val r = ocr.processImage(shot, includeAllConfidenceScores = true)
-                r.texts.indices.filter { i ->
-                    val b = r.boxes[i].boundingRect()
-                    val cx = (b.left + b.right) / 2f
-                    val cy = (b.top + b.bottom) / 2f
-                    UiScreenGraph.shouldIncludeOcrBox(cx / w, cy / h, r.texts[i].lowercase())
-                }.map { r.texts[it] }
-            } catch (t: Throwable) {
-                Log.e(TAG, "OCR closePanels GAGAL: ${t.message}")
-                emptyList()
-            }
+            val texts = readClosePanelOcrTexts(ocr, shot)
             val joined = texts.joinToString(" ").lowercase()
             val id = UiScreenGraph.identify(joined)
 
             when (id.screen) {
                 ScreenId.HUD_MAIN -> {
-                    val unknownOverlay = UiScreenGraph.isUnknownModalCoveringHud(shot, joined)
-                    if (!unknownOverlay) {
-                        shot.recycle()
-                        Log.d(TAG, "layar sudah bersih (HUD_MAIN), selesai")
-                        return
+                    when (handleHudMainOverlay(shot, joined, unknownBackCount)) {
+                        PanelCloseStep.DONE, PanelCloseStep.STOP -> return
+                        PanelCloseStep.BACK_PRESSED -> unknownBackCount++
+                        PanelCloseStep.TAPPED -> {}
                     }
-                    val pinkClose = UiScreenGraph.findPinkCloseButton(shot)
-                    shot.recycle()
-                    if (pinkClose != null) {
-                        Log.w(TAG, "HUD_MAIN tertutup modal baru (tombol X pink) → tap (${pinkClose.first.toInt()},${pinkClose.second.toInt()})")
-                        tap(pinkClose.first, pinkClose.second)
-                        delay(1200)
-                        prevScreen = ScreenId.UNKNOWN
-                    } else if (unknownBackCount < 2) {
-                        unknownBackCount++
-                        Log.w(TAG, "HUD_MAIN tertutup modal baru → tekan Back aman ($unknownBackCount/2)")
-                        back()
-                        delay(1200)
-                        prevScreen = ScreenId.UNKNOWN
-                    } else {
-                        return
-                    }
+                    prevScreen = ScreenId.UNKNOWN
                 }
                 ScreenId.LEAVE_DIALOG -> {
                     shot.recycle()
@@ -1164,51 +1136,117 @@ class CityNavigator(
                     prevScreen = ScreenId.LEAVE_DIALOG
                 }
                 ScreenId.UNKNOWN -> {
-                    // Coba deteksi tombol tutup pink besar di pojok kanan atas HANYA jika ada teks UI.
-                    val pinkClose = if (texts.isNotEmpty()) UiScreenGraph.findPinkCloseButton(shot) else null
-                    val unknownCovering = UiScreenGraph.isUnknownModalCoveringHud(shot, joined)
-                    shot.recycle()
-                    if (pinkClose != null) {
-                        Log.w(TAG, "panel UNKNOWN dengan tombol X pink (${pinkClose.first.toInt()},${pinkClose.second.toInt()}) → tap tutup")
-                        tap(pinkClose.first, pinkClose.second)
-                        delay(1200)
-                        prevScreen = ScreenId.UNKNOWN
-                    } else if (unknownCovering && unknownBackCount < 2) {
-                        unknownBackCount++
-                        Log.w(TAG, "panel UNKNOWN menutupi HP bar → tekan Back aman ($unknownBackCount/2)")
-                        back()
-                        delay(1200)
-                        prevScreen = ScreenId.UNKNOWN
-                    } else {
-                        Log.w(TAG, "status layar UNKNOWN (${texts.size} teks) → TIDAK menekan Back (hindari dialog keluar game)")
-                        return
+                    when (handleUnknownScreen(shot, texts, joined, unknownBackCount)) {
+                        PanelCloseStep.DONE, PanelCloseStep.STOP -> return
+                        PanelCloseStep.BACK_PRESSED -> unknownBackCount++
+                        PanelCloseStep.TAPPED -> {}
                     }
+                    prevScreen = ScreenId.UNKNOWN
                 }
                 else -> {
-                    shot.recycle()
-                    val path = UiScreenGraph.shortestExitPath(id.screen, ScreenId.HUD_MAIN)
-                    val primaryEdge = path.firstOrNull()
-                    val action = if (id.screen == prevScreen) {
-                        UiScreenGraph.fallbackCloseAction(id.screen) ?: primaryEdge?.action
-                    } else {
-                        primaryEdge?.action
-                    }
-                    if (action == null) {
-                        Log.w(TAG, "graf tidak punya edge keluar dari ${id.screen}")
-                        return
-                    }
-                    Log.d(TAG, "recovery #${attempt + 1}: ${id.screen} → ${primaryEdge?.to ?: ScreenId.HUD_MAIN} via $action (penanda '${id.matchedMarker}')")
-                    when (action) {
-                        is UiAction.PressBack -> back()
-                        is UiAction.TapFrac -> tapFrac(action.fx, action.fy)
-                        is UiAction.TapWord -> dismissLeaveDialog()
-                    }
+                    if (!recoverFromKnownScreen(shot, id, attempt, prevScreen)) return
                     prevScreen = id.screen
-                    delay(if (id.screen == ScreenId.CHARACTER_DEAD) 4500L else 1200L)
                 }
             }
         }
         Log.w(TAG, "panel mungkin masih terbuka setelah 5 langkah graf — garden loop akan retry sendiri")
+    }
+
+    /** Hasil satu langkah penutupan panel di [closePanels]. */
+    private enum class PanelCloseStep { DONE, STOP, TAPPED, BACK_PRESSED }
+
+    /** Baca teks OCR yang lolos filter graf untuk layar saat ini (screenshot sudah dimiliki pemanggil). */
+    private fun readClosePanelOcrTexts(ocr: OcrProcessor, shot: Bitmap): List<String> {
+        val w = shot.width.toFloat()
+        val h = shot.height.toFloat()
+        return try {
+            val r = ocr.processImage(shot, includeAllConfidenceScores = true)
+            r.texts.indices.filter { i ->
+                val b = r.boxes[i].boundingRect()
+                val cx = (b.left + b.right) / 2f
+                val cy = (b.top + b.bottom) / 2f
+                UiScreenGraph.shouldIncludeOcrBox(cx / w, cy / h, r.texts[i].lowercase())
+            }.map { r.texts[it] }
+        } catch (t: Throwable) {
+            Log.e(TAG, "OCR closePanels GAGAL: ${t.message}")
+            emptyList()
+        }
+    }
+
+    /** HUD_MAIN terdeteksi: selesai kalau bersih, kalau tidak tutup modal baru via X pink / Back. */
+    private suspend fun handleHudMainOverlay(shot: Bitmap, joined: String, unknownBackCount: Int): PanelCloseStep {
+        val unknownOverlay = UiScreenGraph.isUnknownModalCoveringHud(shot, joined)
+        if (!unknownOverlay) {
+            shot.recycle()
+            Log.d(TAG, "layar sudah bersih (HUD_MAIN), selesai")
+            return PanelCloseStep.DONE
+        }
+        val pinkClose = UiScreenGraph.findPinkCloseButton(shot)
+        shot.recycle()
+        if (pinkClose != null) {
+            Log.w(TAG, "HUD_MAIN tertutup modal baru (tombol X pink) → tap (${pinkClose.first.toInt()},${pinkClose.second.toInt()})")
+            tap(pinkClose.first, pinkClose.second)
+            delay(1200)
+            return PanelCloseStep.TAPPED
+        }
+        if (unknownBackCount < 2) {
+            Log.w(TAG, "HUD_MAIN tertutup modal baru → tekan Back aman (${unknownBackCount + 1}/2)")
+            back()
+            delay(1200)
+            return PanelCloseStep.BACK_PRESSED
+        }
+        return PanelCloseStep.STOP
+    }
+
+    /** Layar UNKNOWN: cari tombol X pink dulu; Back hanya kalau terbukti menutupi HP bar. */
+    private suspend fun handleUnknownScreen(shot: Bitmap, texts: List<String>, joined: String, unknownBackCount: Int): PanelCloseStep {
+        // Coba deteksi tombol tutup pink besar di pojok kanan atas HANYA jika ada teks UI.
+        val pinkClose = if (texts.isNotEmpty()) UiScreenGraph.findPinkCloseButton(shot) else null
+        val unknownCovering = UiScreenGraph.isUnknownModalCoveringHud(shot, joined)
+        shot.recycle()
+        if (pinkClose != null) {
+            Log.w(TAG, "panel UNKNOWN dengan tombol X pink (${pinkClose.first.toInt()},${pinkClose.second.toInt()}) → tap tutup")
+            tap(pinkClose.first, pinkClose.second)
+            delay(1200)
+            return PanelCloseStep.TAPPED
+        }
+        if (unknownCovering && unknownBackCount < 2) {
+            Log.w(TAG, "panel UNKNOWN menutupi HP bar → tekan Back aman (${unknownBackCount + 1}/2)")
+            back()
+            delay(1200)
+            return PanelCloseStep.BACK_PRESSED
+        }
+        Log.w(TAG, "status layar UNKNOWN (${texts.size} teks) → TIDAK menekan Back (hindari dialog keluar game)")
+        return PanelCloseStep.STOP
+    }
+
+    /** Layar panel terdaftar: ikuti jalur BFS terpendek menuju HUD_MAIN. Return false jika menyerah. */
+    private suspend fun recoverFromKnownScreen(
+        shot: Bitmap,
+        id: UiScreenGraph.Identification,
+        attempt: Int,
+        prevScreen: ScreenId?
+    ): Boolean {
+        shot.recycle()
+        val path = UiScreenGraph.shortestExitPath(id.screen, ScreenId.HUD_MAIN)
+        val primaryEdge = path.firstOrNull()
+        val action = if (id.screen == prevScreen) {
+            UiScreenGraph.fallbackCloseAction(id.screen) ?: primaryEdge?.action
+        } else {
+            primaryEdge?.action
+        }
+        if (action == null) {
+            Log.w(TAG, "graf tidak punya edge keluar dari ${id.screen}")
+            return false
+        }
+        Log.d(TAG, "recovery #${attempt + 1}: ${id.screen} → ${primaryEdge?.to ?: ScreenId.HUD_MAIN} via $action (penanda '${id.matchedMarker}')")
+        when (action) {
+            is UiAction.PressBack -> back()
+            is UiAction.TapFrac -> tapFrac(action.fx, action.fy)
+            is UiAction.TapWord -> dismissLeaveDialog()
+        }
+        delay(if (id.screen == ScreenId.CHARACTER_DEAD) 4500L else 1200L)
+        return true
     }
 
     /** Panel kanan sedang mode menu (ada Life) atau mode roda skill? */
@@ -1268,73 +1306,87 @@ class CityNavigator(
         delay(D_NAV)
 
         try {
-            val shot = captureRetry() ?: return null
-            val w = shot.width
-            val h = shot.height
-            val stripH = (h * 0.38f).toInt().coerceIn(1, h)
-            val crop = try {
-                Bitmap.createBitmap(shot, 0, 0, w, stripH)
-            } catch (_: Throwable) {
-                null
-            } finally {
-                if (!shot.isRecycled) shot.recycle()
-            } ?: return null
-
-            val res = try {
-                ocr.processImage(crop, includeAllConfidenceScores = true)
-            } catch (t: Throwable) {
-                Log.w(TAG, "readStaminaFromLifePanel OCR error: ${t.message}")
-                null
-            } finally {
-                crop.recycle()
-            } ?: return null
-
+            val res = ocrTopStrip(ocr) ?: return null
             Log.d(TAG, "readStaminaFromLifePanel: strip='${res.texts.joinToString(" | ")}'")
-
-            var labelY: Float? = null
-            for (i in res.texts.indices) {
-                val lower = res.texts[i].lowercase()
-                if ("stamina" in lower || "stam" in lower || "amina" in lower) {
-                    val r = res.boxes[i].boundingRect()
-                    labelY = (r.top + r.bottom) / 2f
-                    val fixed = LEADING_O_SLASH_REGEX.replace(res.texts[i], "0")
-                    val m = STAM_FRAC_REGEX.find(fixed)
-                    if (m != null) {
-                        val cur = m.groupValues[1].toIntOrNull()
-                        val max = m.groupValues[2].toIntOrNull()
-                        if (cur != null && max != null && max in 1000..6000 && max % 500 == 0 && cur in 0..max) {
-                            Log.d(TAG, "Stamina dari Life panel (satu kotak): $cur/$max")
-                            return cur to max
-                        }
-                    }
-                }
-            }
-
-            data class Cand(val cur: Int, val max: Int, val distY: Float)
-            val cands = mutableListOf<Cand>()
-            for (i in res.texts.indices) {
-                val lower = res.texts[i].lowercase()
-                if ("exp" in lower || "odin" in lower) continue
-                val fixed = LEADING_O_SLASH_REGEX.replace(res.texts[i], "0")
-                val m = STAM_FRAC_REGEX.find(fixed) ?: continue
-                val cur = m.groupValues[1].toIntOrNull() ?: continue
-                val max = m.groupValues[2].toIntOrNull() ?: continue
-                if (max !in 1000..6000 || max % 500 != 0 || cur !in 0..max) continue
-                val r = res.boxes[i].boundingRect()
-                val cy = (r.top + r.bottom) / 2f
-                val dist = if (labelY != null) kotlin.math.abs(cy - labelY) else cy
-                cands.add(Cand(cur, max, dist))
-            }
-            val best = cands.minByOrNull { it.distY }
-            if (best != null) {
-                Log.d(TAG, "Stamina dari Life panel: ${best.cur}/${best.max}")
-                return best.cur to best.max
-            }
-            return null
+            return parseStaminaFromOcr(res)
         } finally {
             closePanels()
         }
     }
+
+    /** Capture layar lalu jalankan OCR hanya pada strip atas (38% teratas). */
+    private suspend fun ocrTopStrip(ocr: OcrProcessor): OcrResult? {
+        val shot = captureRetry() ?: return null
+        val w = shot.width
+        val h = shot.height
+        val stripH = (h * 0.38f).toInt().coerceIn(1, h)
+        val crop = try {
+            Bitmap.createBitmap(shot, 0, 0, w, stripH)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (!shot.isRecycled) shot.recycle()
+        } ?: return null
+
+        return try {
+            ocr.processImage(crop, includeAllConfidenceScores = true)
+        } catch (t: Throwable) {
+            Log.w(TAG, "readStaminaFromLifePanel OCR error: ${t.message}")
+            null
+        } finally {
+            crop.recycle()
+        }
+    }
+
+    /** Cari pasangan "cur/max" stamina di hasil OCR strip atas panel Life. */
+    private fun parseStaminaFromOcr(res: OcrResult): Pair<Int, Int>? {
+        var labelY: Float? = null
+        for (i in res.texts.indices) {
+            val lower = res.texts[i].lowercase()
+            if ("stamina" in lower || "stam" in lower || "amina" in lower) {
+                val r = res.boxes[i].boundingRect()
+                labelY = (r.top + r.bottom) / 2f
+                val fixed = LEADING_O_SLASH_REGEX.replace(res.texts[i], "0")
+                val m = STAM_FRAC_REGEX.find(fixed)
+                if (m != null) {
+                    val cur = m.groupValues[1].toIntOrNull()
+                    val max = m.groupValues[2].toIntOrNull()
+                    if (cur != null && max != null && max in 1000..6000 && max % 500 == 0 && cur in 0..max) {
+                        Log.d(TAG, "Stamina dari Life panel (satu kotak): $cur/$max")
+                        return cur to max
+                    }
+                }
+            }
+        }
+
+        val best = nearestStaminaCandidate(res, labelY)
+        if (best != null) {
+            Log.d(TAG, "Stamina dari Life panel: ${best.cur}/${best.max}")
+            return best.cur to best.max
+        }
+        return null
+    }
+
+    /** Kandidat pecahan "cur/max" valid terdekat dengan label Stamina (atau terdekat dari atas). */
+    private fun nearestStaminaCandidate(res: OcrResult, labelY: Float?): StaminaCandidate? {
+        val cands = mutableListOf<StaminaCandidate>()
+        for (i in res.texts.indices) {
+            val lower = res.texts[i].lowercase()
+            if ("exp" in lower || "odin" in lower) continue
+            val fixed = LEADING_O_SLASH_REGEX.replace(res.texts[i], "0")
+            val m = STAM_FRAC_REGEX.find(fixed) ?: continue
+            val cur = m.groupValues[1].toIntOrNull() ?: continue
+            val max = m.groupValues[2].toIntOrNull() ?: continue
+            if (max !in 1000..6000 || max % 500 != 0 || cur !in 0..max) continue
+            val r = res.boxes[i].boundingRect()
+            val cy = (r.top + r.bottom) / 2f
+            val dist = if (labelY != null) kotlin.math.abs(cy - labelY) else cy
+            cands.add(StaminaCandidate(cur, max, dist))
+        }
+        return cands.minByOrNull { it.distY }
+    }
+
+    private data class StaminaCandidate(val cur: Int, val max: Int, val distY: Float)
 
     /**
      * Navigasi ke kota target lewat Life → Gardening → Plant (scroll-search) → Location button,
