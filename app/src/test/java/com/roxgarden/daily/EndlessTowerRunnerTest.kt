@@ -86,6 +86,18 @@ class EndlessTowerRunnerTest {
                 )
             )
         )
+        // Re-entry Boss floor yang reward-nya sudah Claimed tapi Boss masih hidup (HP bar 100% x30) -> BOSS_ACTIVE!
+        assertEquals(
+            EtRoomType.BOSS_ACTIVE,
+            EndlessTowerRunner.classifyRoom(
+                listOf(
+                    OcrTextHit("100%", 0.55f, 0.11f),
+                    OcrTextHit("x30", 0.67f, 0.11f),
+                    OcrTextHit("Exterminate", 0.72f, 0.34f),
+                    OcrTextHit("Claimed", 0.72f, 0.40f)
+                )
+            )
+        )
         assertEquals(
             EtRoomType.CHOICE_TOTEM,
             EndlessTowerRunner.classifyRoom(
@@ -154,7 +166,7 @@ class EndlessTowerRunnerTest {
         assertNotNull(neMove)
         assertTrue(neMove!!.endX > neMove.startX)
         assertTrue(neMove.endY < neMove.startY)
-        assertTrue(neMove.durationMs in 220L..1400L)
+        assertTrue(neMove.durationMs in 45L..1000L)
 
         val swMove = EndlessTowerRunner.computePortalJoystickSwipe(0.320f, 0.720f)
         assertNotNull(swMove)

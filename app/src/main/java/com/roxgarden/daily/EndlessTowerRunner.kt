@@ -163,7 +163,7 @@ class EndlessTowerRunner(
         // Kaki karakter (titik acuan berdiri di atas portal berwarna)
         private const val CHAR_FEET_X = 0.500f         // 640 / 1280
         private const val CHAR_FEET_Y = 0.604f         // 435 / 720
-        private const val PORTAL_CENTER_TOLERANCE = 0.042f
+        private const val PORTAL_CENTER_TOLERANCE = 0.055f
 
         const val ANGELING_COIN_COST = 20
         const val ANGELING_MAX_STACK = 20
@@ -264,14 +264,22 @@ class EndlessTowerRunner(
                 }) {
                 return EtRoomType.DEATH_DIALOG
             }
-            val objHits = texts.filter { it.cxFrac in 0.62f..0.95f && it.cyFrac in 0.28f..0.48f }
+            val objHits = texts.filter { it.cxFrac in 0.62f..0.95f && it.cyFrac in 0.25f..0.50f }
             val objNorm = objHits.map { norm(it.text) }
 
-            if (objNorm.any { it.contains("playersready") }) {
+            if (objNorm.any { it.contains("playersready") || it.contains("playerready") || it.contains("ready") } ||
+                allNorm.any { it.contains("mysteriousendless") || it.contains("endlessmerchant") }) {
                 return EtRoomType.REST_SHOP_FLOOR
             }
             if (objNorm.any { it.contains("defeated") }) {
                 return EtRoomType.NORMAL_MOB
+            }
+            val bossHpBarVisible = texts.any {
+                it.cxFrac in 0.42f..0.72f && it.cyFrac in 0.04f..0.16f &&
+                    (it.text.contains("%") || Regex("""^x\d{1,3}$""", RegexOption.IGNORE_CASE).matches(it.text.trim()))
+            }
+            if (bossHpBarVisible) {
+                return EtRoomType.BOSS_ACTIVE
             }
             if (objNorm.any { it.contains("claimed") }) {
                 return EtRoomType.BOSS_PORTAL
@@ -373,12 +381,13 @@ class EndlessTowerRunner(
             while (y < y1) {
                 var x = x0
                 while (x < x1) {
-                    // Lewati area kotak objective kanan-tengah & karakter tepat di tengah
+                    // Lewati area kotak objective kanan-tengah, banner news, dan bar HP/SP karakter di tengah
                     val fx = x.toFloat() / w
                     val fy = y.toFloat() / h
                     val inObjectiveBox = fx >= 0.65f && fy <= 0.44f
                     val inNewsBanner = fy <= 0.28f
-                    if (!inObjectiveBox && !inNewsBanner) {
+                    val inCharHpSpBar = fx in 0.44f..0.56f && fy in 0.61f..0.68f
+                    if (!inObjectiveBox && !inNewsBanner && !inCharHpSpBar) {
                         val px = bmp.getPixel(x, y)
                         val r = Color.red(px)
                         val g = Color.green(px)
@@ -393,8 +402,8 @@ class EndlessTowerRunner(
                                 hue in 205f..255f && b >= 180 -> {
                                     blueSumX += x; blueSumY += y; blueCnt++
                                 }
-                                // Oranye bercahaya (portal oranye)
-                                hue in 18f..45f && r >= 200 && g >= 100 -> {
+                                // Oranye bercahaya (portal oranye — ketat agar TIDAK kena peti harta emas kuning g>=170)
+                                hue in 12f..26f && r >= 225 && g in 70..150 && b <= 65 && sat >= 0.72f -> {
                                     orangeSumX += x; orangeSumY += y; orangeCnt++
                                 }
                                 // Hijau bercahaya (portal hijau)
@@ -443,9 +452,10 @@ class EndlessTowerRunner(
 
             val nx = dx / dist
             val ny = dy / dist
-            val radiusX = 0.085f
-            val radiusY = 0.145f
-            val durationMs = (dist * 3400f).toLong().coerceIn(220L, 1400L)
+            val fineScale = if (dist < 0.14f) 0.35f else 1.0f
+            val radiusX = 0.085f * fineScale
+            val radiusY = 0.145f * fineScale
+            val durationMs = (dist * 720f).toLong().coerceIn(45L, 1000L)
             return JoystickMove(
                 startX = JOY_CX,
                 startY = JOY_CY,
@@ -541,6 +551,7 @@ class EndlessTowerRunner(
             var shopVisitedFloor = -1
             var bossEngagedFloor = -1
             var portalSearchIdx = 0
+            var portalWaitStreak = 0
 
             while (isRunning()) {
                 markActivity()
@@ -573,6 +584,7 @@ class EndlessTowerRunner(
                         lastFloor = floor
                         lastProgressMs = System.currentTimeMillis()
                         portalSearchIdx = 0
+                        portalWaitStreak = 0
                     }
                 }
 
@@ -639,11 +651,17 @@ class EndlessTowerRunner(
 
                     EtRoomType.REST_SHOP_FLOOR -> {
                         if (shopVisitedFloor != floor) {
-                            hud("🗼 F$floor: belanja Angeling's Blessing...")
-                            val bought = handleMerchantShopFloor(state.blueCoins)
-                            angelingBought += bought
-                            shopVisitedFloor = floor
-                            lastProgressMs = System.currentTimeMillis()
+                            val coinsNow = state.blueCoins
+                            if (coinsNow != null && coinsNow < ANGELING_COIN_COST) {
+                                Log.d(TAG, "F$floor Rest Room: koin biru=$coinsNow (< $ANGELING_COIN_COST) -> skip toko, langsung portal Timur")
+                                shopVisitedFloor = floor
+                            } else {
+                                hud("🗼 F$floor: belanja Angeling's Blessing...")
+                                val bought = handleMerchantShopFloor(coinsNow)
+                                angelingBought += bought
+                                shopVisitedFloor = floor
+                                lastProgressMs = System.currentTimeMillis()
+                            }
                         }
                         hud("🗼 F$floor: jalan ke portal Timur...")
                         walkToFloor21ExitPortal()
@@ -687,27 +705,31 @@ class EndlessTowerRunner(
                         val bmp = capture()
                         val portal = bmp?.let { findColoredPortalCenter(it) }
                         bmp?.recycle()
-                        if (portal != null) {
+                        if (portal != null && portalWaitStreak < 2) {
                             val move = computePortalJoystickSwipe(portal.xFrac, portal.yFrac)
                             if (move == null) {
-                                Log.d(TAG, "Tepat di pusat portal ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) -> tunggu 5.5s")
+                                portalWaitStreak++
+                                Log.d(TAG, "Tepat di pusat portal ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) -> tunggu 5.5s (ke-$portalWaitStreak)")
                                 delay(5500)
                             } else {
+                                portalWaitStreak = 0
                                 Log.d(TAG, "Geser ke portal ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) dur=${move.durationMs}ms")
                                 swipe(move.startX, move.startY, move.endX, move.endY, move.durationMs)
                                 delay(900)
                             }
                         } else {
-                            // Eksplorasi 4 kuadran arena (NE, NW, SE, SW) bila portal di luar layar
+                            // Eksplorasi 4 kuadran arena (NW, SW, SE, NE) bila portal di luar layar / tidak teleport
+                            portalWaitStreak = 0
                             val quadrants = listOf(
-                                0.08f to -0.14f,  // NE
-                                -0.08f to -0.14f, // NW
-                                0.08f to 0.14f,   // SE
-                                -0.08f to 0.14f   // SW
+                                -0.09f to -0.14f, // NW
+                                -0.09f to 0.14f,  // SW
+                                0.09f to 0.14f,   // SE
+                                0.09f to -0.14f   // NE
                             )
                             val (qx, qy) = quadrants[portalSearchIdx % quadrants.size]
                             portalSearchIdx++
-                            swipe(JOY_CX, JOY_CY, JOY_CX + qx, JOY_CY + qy, 1200L)
+                            Log.d(TAG, "Cari portal kuadran #$portalSearchIdx (dx=$qx, dy=$qy)")
+                            swipe(JOY_CX, JOY_CY, JOY_CX + qx, JOY_CY + qy, 1400L)
                             delay(1000)
                         }
                     }
@@ -724,6 +746,10 @@ class EndlessTowerRunner(
                             tap(MAP_CLOSE_X, MAP_CLOSE_Y)
                             delay(800)
                         } else {
+                            val sample = state.rawTexts
+                                .filter { it.cxFrac >= 0.55f && it.cyFrac <= 0.52f }
+                                .joinToString(" | ") { "${it.text}@(${"%.2f".format(it.cxFrac)},${"%.2f".format(it.cyFrac)})" }
+                            Log.d(TAG, "UNKNOWN F$floor sample=[$sample]")
                             delay(1500)
                         }
                     }
@@ -746,10 +772,23 @@ class EndlessTowerRunner(
 
     // ---- Navigasi Masuk & Pra-Syarat ----
 
+    private suspend fun dismissLeaveGameModalIfPresent(hits: List<OcrTextHit>): Boolean {
+        if (hits.any { norm(it.text).contains("leavethegame") }) {
+            val cancel = hits.firstOrNull { norm(it.text) == "cancel" && it.cyFrac in 0.55f..0.75f }
+            Log.w(TAG, "Modal 'leave the game' terdeteksi -> tap Cancel")
+            tap(cancel?.cxFrac ?: 0.422f, cancel?.cyFrac ?: 0.644f)
+            delay(800)
+            return true
+        }
+        return false
+    }
+
     private suspend fun navigateAndEnterTower(autoBuyKey: Boolean): Boolean {
-        closePanels()
-        // Jika sudah berdiri di Byalan Island (di sebelah batu Endless Stone), langsung tap batunya dulu
-        val preHits = runOcrHits()
+        var preHits = runOcrHits()
+        if (dismissLeaveGameModalIfPresent(preHits)) {
+            preHits = runOcrHits()
+        }
+        // Jika sudah berdiri di Byalan Island (di sebelah batu Endless Stone), langsung tap batunya dulu tanpa closePanels()
         val alreadyOnByalan = preHits.any { it.cxFrac >= 0.80f && it.cyFrac <= 0.12f && norm(it.text).contains("byalan") }
         val alreadyAtStoneDialog = preHits.any {
             norm(it.text).contains("endlessstone") || norm(it.text).contains("checkprogress") ||
@@ -842,7 +881,7 @@ class EndlessTowerRunner(
         pickerBmp?.recycle()
         Log.d(TAG, "Pilih starting floor di y=$chosenFloorY")
         tap(FLOOR_1_BTN_X, chosenFloorY)
-        delay(1200)
+        delay(3500)
 
         var hits = runOcrHits()
         if (hits.any { norm(it.text).contains("formparty") || norm(it.text).contains("party") }) {
@@ -916,6 +955,9 @@ class EndlessTowerRunner(
     private suspend fun openCarnivalAndTapEndlessTower(): Boolean {
         // Pastikan toolbar kanan-atas terbuka lalu tap Carnival
         var hits = runOcrHits()
+        if (dismissLeaveGameModalIfPresent(hits)) {
+            hits = runOcrHits()
+        }
         if (!isCarnivalPanelOpen(hits)) {
             val carnivalIcon = hits.firstOrNull {
                 it.cxFrac in 0.55f..0.82f && it.cyFrac <= 0.16f && norm(it.text) == "carnival"
