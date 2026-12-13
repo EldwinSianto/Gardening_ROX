@@ -74,4 +74,40 @@ class AutoFightControllerTest {
         val ratio = AutoFightController.computeCyanRatio(pixels)
         assertTrue("ratio harus di [0,1], dapat $ratio", ratio in 0f..1f)
     }
+
+    @Test
+    fun `2d region all cyan returns ratio 1 across all rows`() {
+        // Reproduksi tepat dimensi tombol auto-fight di 1280x720: (800,525)..(840,565) = 21x21 = 441 sampel.
+        val cyanPx = argb(20, 210, 250)
+        val ratio = AutoFightController.computeRegionCyanRatio(800, 525, 840, 565) { _, _ -> cyanPx }
+        assertEquals(1f, ratio, 1e-6f)
+    }
+
+    @Test
+    fun `2d region top half cyan and bottom row black returns approx 0_5`() {
+        // Menguji semua baris ikut terhitung, bukan cuma baris terakhir.
+        val cyanPx = argb(20, 210, 250)
+        val darkPx = argb(20, 30, 40)
+        // y = 0, 2, 4, 6 (4 baris: 2 baris atas cyan, 2 baris bawah gelap) -> tepat 0.5
+        val ratio = AutoFightController.computeRegionCyanRatio(0, 0, 10, 6) { _, y ->
+            if (y <= 2) cyanPx else darkPx
+        }
+        assertEquals(0.5f, ratio, 1e-6f)
+    }
+
+    @Test
+    fun `post toggle action prevents blind Skills tap when popup absent`() {
+        assertEquals(
+            AutoFightController.PostToggleAction.SkipNoPopup,
+            AutoFightController.resolvePostToggleAction(popupFoundY = null, afterToggleRatio = 0.35f)
+        )
+        assertEquals(
+            AutoFightController.PostToggleAction.AlreadyOn,
+            AutoFightController.resolvePostToggleAction(popupFoundY = 356f, afterToggleRatio = 0.90f)
+        )
+        assertEquals(
+            AutoFightController.PostToggleAction.TapAllMonsters(356f),
+            AutoFightController.resolvePostToggleAction(popupFoundY = 356f, afterToggleRatio = 0.35f)
+        )
+    }
 }

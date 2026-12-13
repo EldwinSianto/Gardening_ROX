@@ -18,6 +18,12 @@ internal class AutoFightController(
     private val ocrProvider: () -> com.roxgarden.ocr.OcrProcessor?,
     private val norm: (String) -> String
 ) {
+    internal sealed class PostToggleAction {
+        object AlreadyOn : PostToggleAction()
+        data class TapAllMonsters(val yPx: Float) : PostToggleAction()
+        object SkipNoPopup : PostToggleAction()
+    }
+
     companion object {
         // Identik dengan TAG milik OdinManager agar pesan log tidak berubah.
         private const val TAG = "OdinManager"
@@ -46,6 +52,39 @@ internal class AutoFightController(
             }
             return if (total == 0) 0f else cyan.toFloat() / total
         }
+
+        internal fun resolvePostToggleAction(
+            popupFoundY: Float?,
+            afterToggleRatio: Float
+        ): PostToggleAction = when {
+            afterToggleRatio >= AUTO_FIGHT_CYAN_RATIO -> PostToggleAction.AlreadyOn
+            popupFoundY != null -> PostToggleAction.TapAllMonsters(popupFoundY)
+            else -> PostToggleAction.SkipNoPopup
+        }
+
+        internal fun computeRegionCyanRatio(
+            x0: Int,
+            y0: Int,
+            x1: Int,
+            y1: Int,
+            pixelAt: (Int, Int) -> Int
+        ): Float {
+            var cyan = 0; var total = 0
+            var y = y0
+            while (y <= y1) {
+                var x = x0
+                while (x <= x1) {
+                    val p = pixelAt(x, y)
+                    val g = p shr 8 and 0xff
+                    val b = p and 0xff
+                    if (b > 160 && g > 130) cyan++
+                    total++
+                    x += 2
+                }
+                y += 2
+            }
+            return if (total == 0) 0f else cyan.toFloat() / total
+        }
     }
 
     internal fun autoFightCyanRatio(screen: Bitmap): Float {
@@ -54,20 +93,7 @@ internal class AutoFightController(
         val y0 = (AUTO_FIGHT_RECT[1] * h).toInt().coerceIn(0, h - 1)
         val x1 = (AUTO_FIGHT_RECT[2] * w).toInt().coerceIn(x0, w - 1)
         val y1 = (AUTO_FIGHT_RECT[3] * h).toInt().coerceIn(y0, h - 1)
-        val pixels = IntArray((x1 - x0) / 2 + 1)
-        var total = 0
-        var y = y0
-        while (y <= y1) {
-            var x = x0
-            var idx = 0
-            while (x <= x1) {
-                pixels[idx++] = screen.getPixel(x, y)
-                total++
-                x += 2
-            }
-            y += 2
-        }
-        return if (total == 0) 0f else computeCyanRatio(pixels.copyOf(total))
+        return computeRegionCyanRatio(x0, y0, x1, y1) { x, y -> screen.getPixel(x, y) }
     }
 
     /**
@@ -140,18 +166,32 @@ internal class AutoFightController(
                 tap(AUTO_FIGHT_X * w, AUTO_FIGHT_Y * h)
                 delay(1100)
                 val popupScreen = captureRetry()
-                val targetY = if (popupScreen != null) {
+                val action = if (popupScreen != null) {
                     try {
-                        findAutoAttackAllMonstersY(popupScreen) ?: (AUTO_ALL_MONSTERS_BTN_Y * h)
+                        val afterRatio = autoFightCyanRatio(popupScreen)
+                        val foundY = if (afterRatio >= AUTO_FIGHT_CYAN_RATIO) null else findAutoAttackAllMonstersY(popupScreen)
+                        resolvePostToggleAction(foundY, afterRatio)
                     } finally {
                         popupScreen.recycle()
                     }
                 } else {
-                    AUTO_ALL_MONSTERS_BTN_Y * h
+                    PostToggleAction.SkipNoPopup
                 }
-                Log.d(TAG, "auto-fight NYALAKAN: pilih All Monsters di (${(AUTO_ALL_MONSTERS_BTN_X * w).toInt()}, ${targetY.toInt()})")
-                tap(AUTO_ALL_MONSTERS_BTN_X * w, targetY)
-                delay(1100)
+                when (action) {
+                    PostToggleAction.AlreadyOn -> {
+                        Log.d(TAG, "auto-fight ternyata sudah ON pasca tap -> tidak perlu pilih All Monsters")
+                        return
+                    }
+                    is PostToggleAction.TapAllMonsters -> {
+                        Log.d(TAG, "auto-fight NYALAKAN: pilih All Monsters di (${(AUTO_ALL_MONSTERS_BTN_X * w).toInt()}, ${action.yPx.toInt()})")
+                        tap(AUTO_ALL_MONSTERS_BTN_X * w, action.yPx)
+                        delay(1100)
+                    }
+                    PostToggleAction.SkipNoPopup -> {
+                        // Jangan tap fallback buta (1125, 358): titik itu mengenai ikon Skills di menu kanan!
+                        Log.w(TAG, "popup auto-attack tidak terlihat setelah tap auto -> batal tap All Monsters (cegah salah tap Skills)")
+                    }
+                }
             } else {
                 // Popup sudah terbuka -> jangan ketuk tombol "auto" lagi (malah menutup popup).
                 Log.d(TAG, "auto-fight popup sudah terbuka -> langsung pilih All Monsters di (${(AUTO_ALL_MONSTERS_BTN_X * w).toInt()}, ${popupY.toInt()})")
