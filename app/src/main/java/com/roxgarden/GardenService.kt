@@ -8,8 +8,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.Intent
-import android.content.BroadcastReceiver
-import android.content.IntentFilter
+
 import android.os.Build
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -55,6 +54,7 @@ import com.roxgarden.core.BotDecision
 import com.roxgarden.core.BotOrchestrator
 import com.roxgarden.core.BotPhase
 import com.roxgarden.core.PerfStats
+import com.roxgarden.core.ServiceReceiverRegistry
 import com.roxgarden.core.TapTracker
 import com.roxgarden.garden.CityNavigator
 import com.roxgarden.garden.GardenPlanner
@@ -354,16 +354,82 @@ class GardenService : AccessibilityService() {
         updateRealDisplaySize()
     }
 
-    // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.DAILY_MISSION --ei max 0
-    // Tambah --ez skipnav true untuk langsung ke loop misi (lewati navigasi papan) saat menyetel.
-    private val dailyMissionReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            val max = intent?.getIntExtra("max", 10) ?: 10
-            val skipNav = intent?.getBooleanExtra("skipnav", false) ?: false
-            Log.d(TAG, "DAILY MISSION dipicu manual via broadcast (max=$max skipnav=$skipNav)")
-            startDailyMission(max, skipNav)
-        }
+    // Receiver broadcast test/ADB trigger diekstrak ke ServiceReceiverRegistry (Extract Class)
+    // — action, RECEIVER_EXPORTED, dan perilaku identik 100%.
+    private val receiverRegistry: ServiceReceiverRegistry by lazy {
+        ServiceReceiverRegistry(
+            context = this,
+            onDailyMission = { max, skipNav ->
+                Log.d(TAG, "DAILY MISSION dipicu manual via broadcast (max=$max skipnav=$skipNav)")
+                startDailyMission(max, skipNav)
+            },
+            onGuildOrder = { max ->
+                Log.d(TAG, "GUILD ORDER dipicu manual via broadcast (max=$max)")
+                startGuildOrders(max)
+            },
+            onOdinTest = {
+                Log.d(TAG, "ODIN BURN dipicu manual via broadcast")
+                startOdinBurn()
+            },
+            onWeatherTest = {
+                Log.d(TAG, "WEATHER scan dipicu manual via broadcast")
+                gardenPaused = true
+                handler.removeCallbacks(gardenLoop)
+                scope.launch {
+                    try {
+                        reloadPlantSelection()
+                        weatherScanner.scan()
+                        planAndNavigate()
+                    } finally {
+                        gardenPaused = false
+                        handler.post { handler.postDelayed(gardenLoop, 6000) }
+                    }
+                }
+            },
+            onNavTest = { plantId, cityArg ->
+                reloadPlantSelection()
+                gardenPaused = true
+                handler.removeCallbacks(gardenLoop)
+                scope.launch {
+                    try {
+                        if (plantId != null) {
+                            val plant = PlantCatalog.byId(plantId) ?: run {
+                                Log.w(TAG, "NAV_BOOST: plant '$plantId' tidak ada di katalog"); return@launch
+                            }
+                            val city = cityArg ?: plant.cities.firstOrNull() ?: run {
+                                Log.w(TAG, "NAV_BOOST: '$plantId' tak punya kota"); return@launch
+                            }
+                            Log.d(TAG, "NAV_BOOST manual → '${plant.displayName}' @ '$city'")
+                            if (cityNavigator.navigateTo(plant, city)) { currentPlantId = plant.id; currentCity = city }
+                        } else {
+                            planAndNavigate()
+                        }
+                    } finally {
+                        gardenPaused = false
+                        handler.post { handler.postDelayed(gardenLoop, 6000) }
+                    }
+                }
+            },
+            onStuckTest = {
+                Log.d(TAG, "STUCK_TEST: paksa pemulihan navigasi sekarang")
+                lastGardenActivityMs = System.currentTimeMillis() - GARDEN_STUCK_MS - 1000
+                recoverStuckNavigation(gardenLoop)
+            },
+            onPanelTest = {
+                gardenPaused = true
+                handler.removeCallbacks(gardenLoop)
+                scope.launch {
+                    try {
+                        val ok = cityNavigator.ensureLifeMenuOpen()
+                        Log.d(TAG, "PANEL_TEST hasil: ${if (ok) "panel menu SIAP (Life terlihat)" else "GAGAL buka panel menu"}")
+                    } finally {
+                        gardenPaused = false
+                        handler.post { handler.postDelayed(gardenLoop, 6000) }
+                    }
+                }
+            },
+            syncDisplayForTestBroadcast = { syncDisplayForTestBroadcast() }
+        )
     }
 
     // ── GUILD ORDERS (fitur terpisah, bisa dibuang) ────────────────────────
@@ -440,15 +506,7 @@ class GardenService : AccessibilityService() {
         }
     }
 
-    // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.RUN_GUILD_ORDER --ei max 1
-    private val guildOrderReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            val max = intent?.getIntExtra("max", 8) ?: 8
-            Log.d(TAG, "GUILD ORDER dipicu manual via broadcast (max=$max)")
-            startGuildOrders(max)
-        }
-    }
+
 
     // ── ODIN CHECK & BURN (fitur terpisah, bisa dibuang) ──────────────────
     private val odinManager by lazy {
@@ -896,91 +954,6 @@ class GardenService : AccessibilityService() {
         }
     }
 
-    // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.BURN_ODIN
-    private val odinTestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            Log.d(TAG, "ODIN BURN dipicu manual via broadcast")
-            startOdinBurn()
-        }
-    }
-    // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.SCAN_WEATHER
-    private val weatherTestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            Log.d(TAG, "WEATHER scan dipicu manual via broadcast")
-            gardenPaused = true
-            handler.removeCallbacks(gardenLoop)
-            scope.launch {
-                try {
-                    reloadPlantSelection()
-                    weatherScanner.scan()
-                    planAndNavigate()
-                } finally {
-                    gardenPaused = false
-                    handler.post { handler.postDelayed(gardenLoop, 6000) }
-                }
-            }
-        }
-    }
-    // Test navigasi: adb shell am broadcast -a com.roxgarden.NAV_BOOST [--es plant cactus] [--es city Morroc]
-    private val navTestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            reloadPlantSelection()
-            val plantId = intent?.getStringExtra("plant")
-            val cityArg = intent?.getStringExtra("city")
-            gardenPaused = true
-            handler.removeCallbacks(gardenLoop)
-            scope.launch {
-                try {
-                    if (plantId != null) {
-                        val plant = PlantCatalog.byId(plantId) ?: run {
-                            Log.w(TAG, "NAV_BOOST: plant '$plantId' tidak ada di katalog"); return@launch
-                        }
-                        val city = cityArg ?: plant.cities.firstOrNull() ?: run {
-                            Log.w(TAG, "NAV_BOOST: '$plantId' tak punya kota"); return@launch
-                        }
-                        Log.d(TAG, "NAV_BOOST manual → '${plant.displayName}' @ '$city'")
-                        if (cityNavigator.navigateTo(plant, city)) { currentPlantId = plant.id; currentCity = city }
-                    } else {
-                        planAndNavigate()
-                    }
-                } finally {
-                    gardenPaused = false
-                    handler.post { handler.postDelayed(gardenLoop, 6000) }
-                }
-            }
-        }
-    }
-    // Test watchdog nyangkut TANPA menunggu 5 menit:
-    //   adb shell am broadcast -a com.roxgarden.STUCK_TEST
-    private val stuckTestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            Log.d(TAG, "STUCK_TEST: paksa pemulihan navigasi sekarang")
-            lastGardenActivityMs = System.currentTimeMillis() - GARDEN_STUCK_MS - 1000
-            recoverStuckNavigation(gardenLoop)
-        }
-    }
-    // Test panel kanan (skill ↔ menu) TANPA pindah map:
-    //   adb shell am broadcast -a com.roxgarden.PANEL_TEST
-    private val panelTestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            gardenPaused = true
-            handler.removeCallbacks(gardenLoop)
-            scope.launch {
-                try {
-                    val ok = cityNavigator.ensureLifeMenuOpen()
-                    Log.d(TAG, "PANEL_TEST hasil: ${if (ok) "panel menu SIAP (Life terlihat)" else "GAGAL buka panel menu"}")
-                } finally {
-                    gardenPaused = false
-                    handler.post { handler.postDelayed(gardenLoop, 6000) }
-                }
-            }
-        }
-    }
     // ──────────────────────────────────────────────────────────────────────
 
     // Hint angka dari teks popup captcha (dibaca dari area status yang lebih luas)
@@ -1099,33 +1072,9 @@ class GardenService : AccessibilityService() {
                 )
             }
         }, 15000)
-        // ── WEATHER SCAN test trigger (removable) ──
-        val wf = IntentFilter("com.roxgarden.SCAN_WEATHER")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(weatherTestReceiver, wf, Context.RECEIVER_EXPORTED)
-        else registerReceiver(weatherTestReceiver, wf)
-        // ── CITY NAV test trigger (removable) ──
-        val nf = IntentFilter("com.roxgarden.NAV_BOOST")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(navTestReceiver, nf, Context.RECEIVER_EXPORTED)
-        else registerReceiver(navTestReceiver, nf)
-        val pf = IntentFilter("com.roxgarden.PANEL_TEST")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(panelTestReceiver, pf, Context.RECEIVER_EXPORTED)
-        else registerReceiver(panelTestReceiver, pf)
-        val sf = IntentFilter("com.roxgarden.STUCK_TEST")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(stuckTestReceiver, sf, Context.RECEIVER_EXPORTED)
-        else registerReceiver(stuckTestReceiver, sf)
-        // ── DAILY MISSION test trigger (removable) ──
-        val df = IntentFilter("com.roxgarden.DAILY_MISSION")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(dailyMissionReceiver, df, Context.RECEIVER_EXPORTED)
-        else registerReceiver(dailyMissionReceiver, df)
-        // ── ODIN BURN test trigger (removable) ──
-        val of = IntentFilter("com.roxgarden.BURN_ODIN")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(odinTestReceiver, of, Context.RECEIVER_EXPORTED)
-        else registerReceiver(odinTestReceiver, of)
-        // ── GUILD ORDER test trigger (removable) ──
-        val gf = IntentFilter("com.roxgarden.RUN_GUILD_ORDER")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(guildOrderReceiver, gf, Context.RECEIVER_EXPORTED)
-        else registerReceiver(guildOrderReceiver, gf)
-        // ───────────────────────────────────────
+        // Semua receiver test/ADB trigger diregistrasi lewat ServiceReceiverRegistry
+        // (Extract Class) — urutan, action, dan RECEIVER_EXPORTED identik.
+        receiverRegistry.registerAll()
     }
 
     private fun initOcr() {
@@ -1474,13 +1423,7 @@ class GardenService : AccessibilityService() {
         floatingControl?.hide()
         debugOverlay?.hide()
         botHud?.hide()
-        try { unregisterReceiver(weatherTestReceiver) } catch (_: Throwable) {}  // WEATHER (removable)
-        try { unregisterReceiver(navTestReceiver) } catch (_: Throwable) {}      // CITY NAV (removable)
-        try { unregisterReceiver(panelTestReceiver) } catch (_: Throwable) {}    // CITY NAV (removable)
-        try { unregisterReceiver(stuckTestReceiver) } catch (_: Throwable) {}    // CITY NAV (removable)
-        try { unregisterReceiver(dailyMissionReceiver) } catch (_: Throwable) {}  // DAILY MISSION (removable)
-        try { unregisterReceiver(odinTestReceiver) } catch (_: Throwable) {}      // ODIN BURN (removable)
-        try { unregisterReceiver(guildOrderReceiver) } catch (_: Throwable) {}    // GUILD ORDER (removable)
+        receiverRegistry.unregisterAll()
         // Shell root persisten hidup selama service — tanpa ini prosesnya menggantung setelah
         // service mati (dan `su` yatim tetap memegang fd).
         screenCapturer.destroy()
