@@ -26,6 +26,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import com.roxgarden.core.ServiceWatchdog
 import com.roxgarden.ocr.ModelManager
 import com.roxgarden.garden.GardenScreenAnalyzer.GameStatus
 import com.roxgarden.garden.GardenScreenAnalyzer.GardeningMode
@@ -100,7 +101,35 @@ class GardenService : AccessibilityService() {
     // Obatnya: kalau sekian lama TIDAK ADA aktivitas kebun padahal masih di dalam window gardening,
     // paksa navigasi ulang (force) supaya tombol lokasi menuntun karakter kembali ke kebun.
     private val GARDEN_STUCK_MS = 5 * 60_000L
-    @Volatile private var lastGardenActivityMs = 0L
+    // State watchdog (lastGardenActivityMs) hidup di ServiceWatchdog — lihat core/ServiceWatchdog.kt
+    private val watchdog: ServiceWatchdog by lazy {
+        ServiceWatchdog(
+            stuckThresholdMs = GARDEN_STUCK_MS,
+            tag = TAG,
+            setGardenPaused = { gardenPaused = it },
+            removeLoopCallbacks = { handler.removeCallbacks(gardenLoop) },
+            launchRecovery = { block -> gardenAuxJob = scope.launch { block() } },
+            getLoopGeneration = { loopGeneration },
+            bumpLoopGeneration = { ++loopGeneration },
+            cancelAuxJob = { gardenAuxJob?.cancel() },
+            isRunning = { isRunning },
+            repostLoop = { loop, gen -> handler.post { if (isRunning && gen == loopGeneration) handler.postDelayed(loop, 5000) } },
+            reloadPlantSelection = { reloadPlantSelection() },
+            resolveRecoveryTarget = { stuckRecoveryTarget() },
+            navigateToTarget = { target ->
+                val choice = target as GardenPlanner.Choice
+                cityNavigator.navigateTo(choice.plant, choice.city, force = true)
+            },
+            onRecoverySuccess = { target ->
+                val choice = target as GardenPlanner.Choice
+                currentPlantId = choice.plant.id; currentCity = choice.city
+                Log.d(TAG, "WATCHDOG: navigasi ulang BERHASIL → '${choice.plant.displayName}' @ '${choice.city}'")
+            },
+            onRecoveryFailure = {
+                Log.w(TAG, "WATCHDOG: navigasi ulang GAGAL — dicoba lagi 5 menit lagi")
+            }
+        )
+    }
 
     // ── MULTI-DISPLAY (tab MuMu = display terpisah) ────────────────────────
     // Capture & gesture diarahkan ke display tempat game berada — urutan buka tab jadi tak penting.
@@ -412,7 +441,7 @@ class GardenService : AccessibilityService() {
             },
             onStuckTest = {
                 Log.d(TAG, "STUCK_TEST: paksa pemulihan navigasi sekarang")
-                lastGardenActivityMs = System.currentTimeMillis() - GARDEN_STUCK_MS - 1000
+                watchdog.forceStuck()
                 recoverStuckNavigation(gardenLoop)
             },
             onPanelTest = {
@@ -1296,13 +1325,9 @@ class GardenService : AccessibilityService() {
 
     // ── WATCHDOG NAVIGASI ──────────────────────────────────────────────────
 
-    private fun markGardenActivity() { lastGardenActivityMs = System.currentTimeMillis() }
+    private fun markGardenActivity() { watchdog.markActivity() }
 
-    private fun gardenStuckTooLong(): Boolean {
-        val last = lastGardenActivityMs
-        if (last == 0L) return false   // belum pernah aktif (baru START) → jangan langsung memaksa
-        return System.currentTimeMillis() - last > GARDEN_STUCK_MS
-    }
+    private fun gardenStuckTooLong(): Boolean = watchdog.isStuckTooLong()
 
     /** Ke mana harus kembali saat nyangkut: rencana boost → kota tempat berdiri → lokasi terakhir → prioritas tertinggi. */
     private suspend fun stuckRecoveryTarget(): GardenPlanner.Choice? {
@@ -1324,38 +1349,7 @@ class GardenService : AccessibilityService() {
     }
 
     private fun recoverStuckNavigation(loop: Runnable) {
-        val idleMin = (System.currentTimeMillis() - lastGardenActivityMs) / 60_000
-        Log.w(TAG, "WATCHDOG: ${idleMin} menit tanpa aktivitas kebun padahal di dalam window → paksa navigasi ulang")
-        gardenPaused = true
-        handler.removeCallbacks(loop)
-        markGardenActivity()   // reset SEKARANG: kalau pemulihan gagal, tunggu 5 menit lagi (jangan spam)
-        val gen = ++loopGeneration
-        gardenAuxJob?.cancel()
-        gardenAuxJob = scope.launch {
-            try {
-                reloadPlantSelection()
-                val target = stuckRecoveryTarget()
-                if (target == null) {
-                    Log.w(TAG, "WATCHDOG: tidak ada tanaman terpilih — tidak bisa memulihkan")
-                    return@launch
-                }
-                // force = true: kotanya mungkin SUDAH benar; yang salah posisi karakter. Tanpa force,
-                // navigateTo cuma bilang "sudah di kota ini" lalu diam.
-                val ok = cityNavigator.navigateTo(target.plant, target.city, force = true)
-                if (ok) {
-                    currentPlantId = target.plant.id; currentCity = target.city
-                    Log.d(TAG, "WATCHDOG: navigasi ulang BERHASIL → '${target.plant.displayName}' @ '${target.city}'")
-                } else {
-                    Log.w(TAG, "WATCHDOG: navigasi ulang GAGAL — dicoba lagi 5 menit lagi")
-                }
-            } finally {
-                markGardenActivity()
-                gardenPaused = false
-                if (isRunning && gen == loopGeneration) {
-                    handler.post { if (isRunning && gen == loopGeneration) handler.postDelayed(loop, 5000) }
-                }
-            }
-        }
+        watchdog.recoverStuckNavigation(loop)
     }
 
     /** Pilih (plant,city) by prioritas; navigasi kalau beda dari lokasi sekarang. Return true kalau benar-benar pindah. */
