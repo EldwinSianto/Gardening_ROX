@@ -17,6 +17,10 @@ import android.widget.LinearLayout
 import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import com.roxgarden.core.BotConfig
+import com.roxgarden.garden.PlantCatalog
+import com.roxgarden.garden.PlantConfig
+import com.roxgarden.garden.PlantDef
 
 class MainActivity : AppCompatActivity() {
 
