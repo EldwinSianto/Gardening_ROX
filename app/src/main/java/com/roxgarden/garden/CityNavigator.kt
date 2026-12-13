@@ -496,31 +496,18 @@ class CityNavigator(
     var targetPlantAsset: String = "plants/cactus.png"
 
     private val templateCache = mutableMapOf<String, Bitmap?>()
-    private var gridOrdersLoaded = false
-    private val gridOrders = mutableMapOf<String, Int>()
-    @Volatile private var lastKnownGridOrder: Int? = null
 
-    private fun ensureGridOrdersLoaded() {
-        if (gridOrdersLoaded) return
-        gridOrdersLoaded = true
-        for (p in PlantCatalog.ALL) {
-            if (p.gridIndex >= 0) gridOrders[p.id] = p.gridIndex
-        }
-        gridOrders.putAll(parseGridOrders(loadGridOrders()))
-    }
-
-    private fun effectiveGridOrder(plant: PlantDef): Int? {
-        ensureGridOrdersLoaded()
-        return gridOrders[plant.id] ?: plant.gridIndex.takeIf { it >= 0 }
-    }
-
-    private fun recordPlantOrder(plantId: String, order: Int) {
-        ensureGridOrdersLoaded()
-        lastKnownGridOrder = order
-        if (gridOrders[plantId] != order) {
-            gridOrders[plantId] = order
-            saveGridOrders(serializeGridOrders(gridOrders))
-        }
+    private val plantGridFinder: PlantGridFinder by lazy {
+        PlantGridFinder(
+            capture = capture,
+            tap = tap,
+            ocrProvider = ocrProvider,
+            loadAsset = loadAsset,
+            swipe = swipe,
+            regionPx = regionPx,
+            saveGridOrders = saveGridOrders,
+            loadGridOrders = loadGridOrders
+        )
     }
 
     private fun getTemplate(path: String): Bitmap? = templateCache.getOrPut(path) {
@@ -578,40 +565,6 @@ class CityNavigator(
         }
     }
 
-    /**
-     * Pencocokan ikon tanaman memakai Joint RGB ZNCC agar tanaman yang terkunci (locked gelap)
-     * maupun terbuka (unlocked putih) dan terpilih (bingkai biru) tetap terdeteksi dari 1 aset.
-     */
-    private fun findPlantTemplate(screen: Bitmap, tmpl: Bitmap, searchRect: IntArray? = null): Pair<Float, Float>? {
-        val sw = screen.width; val sh = screen.height
-        val tw = tmpl.width; val th = tmpl.height
-        if (sw - tw < 0 || sh - th < 0) return null
-
-        val rl = searchRect?.get(0)?.coerceIn(0, sw - tw) ?: 0
-        val rt = searchRect?.get(1)?.coerceIn(0, sh - th) ?: 0
-        val rr = (searchRect?.get(2) ?: sw).coerceIn(rl + 1, sw)
-        val rb = (searchRect?.get(3) ?: sh).coerceIn(rt + 1, sh)
-
-        if (rr - rl < tw || rb - rt < th) return null
-        val roiW = rr - rl
-        val roiH = rb - rt
-        val screenPx = IntArray(roiW * roiH)
-        screen.getPixels(screenPx, 0, roiW, rl, rt, roiW, roiH)
-        val tmplPx = IntArray(tw * th)
-        tmpl.getPixels(tmplPx, 0, tw, 0, 0, tw, th)
-
-        var (score, bestDx, bestDy) = searchBestPlantZncc(screenPx, roiW, roiH, tmplPx, tw, th, 0, 0, roiW, roiH)
-        if (bestDx >= 0) { bestDx += rl; bestDy += rt }
-        Log.d(TAG, "plant ZNCC=${"%.3f".format(score)} pos=($bestDx,$bestDy)")
-        return if (bestDx >= 0 && score >= PLANT_ZNCC_THRESHOLD) {
-            Log.d(TAG, "plant match OK ZNCC=${"%.3f".format(score)} → center=(${bestDx + tw / 2},${bestDy + th / 2})")
-            (bestDx + tw / 2f) to (bestDy + th / 2f)
-        } else {
-            Log.w(TAG, "plant match GAGAL ZNCC=${"%.3f".format(score)} best pos=($bestDx,$bestDy) threshold=$PLANT_ZNCC_THRESHOLD")
-            null
-        }
-    }
-
     private suspend fun tapTemplate(assetPath: String, label: String): Boolean {
         val tmpl = getTemplate(assetPath) ?: run {
             Log.w(TAG, "tapTemplate '$label': template tidak ada"); return false
@@ -625,250 +578,7 @@ class CityNavigator(
         return true
     }
 
-    // Hitung titik swipe vertikal di dalam grid. Return (gx, yTop, yBot).
-    private suspend fun gridSwipeBounds(): Triple<Float, Float, Float>? {
-        val screen = captureRetry() ?: return null
-        val grid = regionPx("garden_grid", screen)
-        val sw = screen.width; val sh = screen.height
-        screen.recycle()
-        // Jarak swipe KECIL (~26% tinggi grid) → scroll terkontrol ~2 baris, tidak melompat banyak.
-        return if (grid != null) {
-            val gx = (grid[0] + grid[2]) / 2f
-            val yTop = grid[1] + (grid[3] - grid[1]) * 0.40f
-            val yBot = grid[1] + (grid[3] - grid[1]) * 0.66f
-            Triple(gx, yTop, yBot)
-        } else {
-            Triple(sw * 0.27f, sh * 0.46f, sh * 0.72f)
-        }
-    }
-
-    // Reset grid ke paling atas — encyclopedia ingat posisi scroll terakhir, jadi tanaman di atas
-    // posisi terakhir tak akan ketemu kalau cuma scroll ke bawah.
-    private suspend fun scrollEncyclopediaToTop() {
-        val b = gridSwipeBounds() ?: return
-        val (gx, yTop, yBot) = b
-        Log.d(TAG, "reset encyclopedia ke atas ($SCROLL_TO_TOP×)")
-        repeat(SCROLL_TO_TOP) {
-            swipe(gx, yTop, gx, yBot, SWIPE_MS)   // konten turun → ke arah awal (atas), pelan biar tak fling
-            delay(250L)
-        }
-    }
-
-    /**
-     * Verifikasi judul tanaman di panel detail kanan setelah tap ikon di grid.
-     * Mencegah salah pilih tanaman lain (mis. Chili/Wheat) yang tidak punya tombol kota target.
-     */
-    private suspend fun verifyAndRetryPlantSelection(expectedName: String, tapPos: Pair<Float, Float>): Boolean {
-        val ocr = ocrProvider() ?: return true
-        for (attempt in 0..2) {
-            delay(1100L)
-            val screen = captureRetry() ?: return true
-            val w = screen.width; val h = screen.height
-            val x0 = (w * 0.48f).toInt().coerceIn(0, w - 1)
-            val y0 = (h * 0.12f).toInt().coerceIn(0, h - 1)
-            val cw = (w * 0.44f).toInt().coerceAtLeast(1).coerceAtMost(w - x0)
-            val ch = (h * 0.22f).toInt().coerceAtLeast(1).coerceAtMost(h - y0)
-            var crop: Bitmap? = null
-            val texts = try {
-                crop = Bitmap.createBitmap(screen, x0, y0, cw, ch)
-                ocr.processImage(crop, includeAllConfidenceScores = true).texts
-            } catch (_: Throwable) {
-                emptyList()
-            } finally {
-                if (crop != null && !crop.isRecycled) crop.recycle()
-                if (!screen.isRecycled) screen.recycle()
-            }
-            Log.d(TAG, "detail tanaman OCR: '${texts.joinToString(" | ")}' (target='$expectedName')")
-            if (texts.isEmpty()) return true
-            if (plantNameMatches(texts, expectedName)) {
-                Log.d(TAG, "verifikasi tanaman OK: '$expectedName'")
-                return true
-            }
-            if (attempt < 2) {
-                Log.w(TAG, "tanaman terpilih salah (bukan '$expectedName') → tap ulang (${tapPos.first.toInt()},${tapPos.second.toInt()})")
-                tap(tapPos.first, tapPos.second)
-            }
-        }
-        Log.w(TAG, "gagal verifikasi pilihan tanaman '$expectedName' setelah 3 cek")
-        return false
-    }
-
-    /** Cek kemiripan piksel khusus di dalam region grid agar animasi luar panel tidak mengganggu deteksi mentok. */
-    private fun framesSimilarInRect(a: Bitmap, b: Bitmap, rect: IntArray?, threshold: Double = 3.5): Boolean {
-        if (a.width != b.width || a.height != b.height) return false
-        val rl = rect?.get(0)?.coerceIn(0, a.width - 1) ?: (a.width * 0.08).toInt()
-        val rt = rect?.get(1)?.coerceIn(0, a.height - 1) ?: (a.height * 0.25).toInt()
-        val rr = rect?.get(2)?.coerceIn(rl + 1, a.width) ?: (a.width * 0.45).toInt()
-        val rb = rect?.get(3)?.coerceIn(rt + 1, a.height) ?: (a.height * 0.85).toInt()
-        val step = 12
-        var sum = 0L; var n = 0
-        var y = rt
-        while (y < rb) {
-            var x = rl
-            while (x < rr) {
-                val pa = a.getPixel(x, y); val pb = b.getPixel(x, y)
-                val la = (pa shr 16 and 0xff) + (pa shr 8 and 0xff) + (pa and 0xff)
-                val lb = (pb shr 16 and 0xff) + (pb shr 8 and 0xff) + (pb and 0xff)
-                sum += kotlin.math.abs(la - lb); n++
-                x += step
-            }
-            y += step
-        }
-        return n == 0 || (sum.toDouble() / n / 3.0) <= threshold
-    }
-
-    /** Deteksi tanaman lain di layar saat ini sebagai anchor visual urutan grid. */
-    private fun detectVisibleAnchor(screen: Bitmap, excludePlantId: String, grid: IntArray?): Pair<PlantDef, Int>? {
-        val candidates = selectAnchorCandidates(PlantCatalog.ALL, excludePlantId, lastKnownGridOrder)
-        if (candidates.isEmpty()) return null
-        val sw = screen.width; val sh = screen.height
-        val screenPx = IntArray(sw * sh)
-        screen.getPixels(screenPx, 0, sw, 0, 0, sw, sh)
-        for (other in candidates) {
-            val order = effectiveGridOrder(other) ?: continue
-            val tmpl = getTemplate(other.iconAsset) ?: continue
-            val tw = tmpl.width; val th = tmpl.height
-            if (sw - tw < 0 || sh - th < 0) continue
-            val rl = grid?.get(0)?.coerceIn(0, sw - tw) ?: 0
-            val rt = grid?.get(1)?.coerceIn(0, sh - th) ?: 0
-            val rr = (grid?.get(2) ?: sw).coerceIn(rl + 1, sw)
-            val rb = (grid?.get(3) ?: sh).coerceIn(rt + 1, sh)
-            val tmplPx = IntArray(tw * th)
-            tmpl.getPixels(tmplPx, 0, tw, 0, 0, tw, th)
-            val (score, _, _) = searchBestPlantZncc(screenPx, sw, sh, tmplPx, tw, th, rl, rt, rr, rb)
-            if (score >= PLANT_ZNCC_THRESHOLD) {
-                Log.d(TAG, "anchor visual terdeteksi: '${other.displayName}' (order=$order, ZNCC=${"%.3f".format(score)})")
-                return other to order
-            }
-        }
-        return null
-    }
-
-    /** Baca level gathering tanaman yang sedang terpilih di panel detail kanan. */
-    private fun readDetailGatheringLevel(screen: Bitmap): Int? {
-        val ocr = ocrProvider() ?: return null
-        val w = screen.width; val h = screen.height
-        val x0 = (w * 0.48f).toInt().coerceIn(0, w - 1)
-        val y0 = (h * 0.12f).toInt().coerceIn(0, h - 1)
-        val cw = (w * 0.44f).toInt().coerceAtLeast(1).coerceAtMost(w - x0)
-        val ch = (h * 0.22f).toInt().coerceAtLeast(1).coerceAtMost(h - y0)
-        var crop: Bitmap? = null
-        return try {
-            crop = Bitmap.createBitmap(screen, x0, y0, cw, ch)
-            val texts = ocr.processImage(crop, includeAllConfidenceScores = true).texts
-            parseGatheringLevel(texts)
-        } catch (_: Throwable) {
-            null
-        } finally {
-            if (crop != null && !crop.isRecycled) crop.recycle()
-        }
-    }
-
-    private suspend fun scrollSweepDirection(
-        plant: PlantDef,
-        tmpl: Bitmap,
-        goDown: Boolean,
-        maxSteps: Int,
-        baseOrder: Int?
-    ): Boolean {
-        var prev: Bitmap? = null
-        var sameStreak = 0
-        try {
-            for (step in 1..maxSteps) {
-                val b = gridSwipeBounds() ?: break
-                val (gx, yTop, yBot) = b
-                Log.d(TAG, "'${plant.displayName}' scroll ${if (goDown) "BAWAH" else "ATAS"} ($step/$maxSteps)")
-                if (goDown) swipe(gx, yBot, gx, yTop, SWIPE_MS)
-                else swipe(gx, yTop, gx, yBot, SWIPE_MS)
-                delay(D_SCROLL)
-
-                val cur = captureStable() ?: break
-                val grid = regionPx("garden_grid", cur)
-                val pos = withContext(Dispatchers.Default) { findPlantTemplate(cur, tmpl, grid) }
-                if (pos != null) {
-                    prev?.recycle(); prev = null
-                    cur.recycle()
-                    Log.d(TAG, "tap '${plant.displayName}' (scroll ${if (goDown) "bawah" else "atas"} #$step) → (${pos.first.toInt()},${pos.second.toInt()})")
-                    tap(pos.first, pos.second)
-                    if (!verifyAndRetryPlantSelection(plant.displayName, pos)) return false
-                    val learned = effectiveGridOrder(plant)
-                        ?: baseOrder?.let { (if (goDown) it + step * 8 else it - step * 8).coerceAtLeast(0) }
-                    if (learned != null) recordPlantOrder(plant.id, learned)
-                    return true
-                }
-                if (prev != null && framesSimilarInRect(prev, cur, grid)) {
-                    sameStreak++
-                    if (sameStreak >= 2) {
-                        Log.d(TAG, "grid mentok ${if (goDown) "bawah" else "atas"} di langkah $step")
-                        prev.recycle(); prev = null
-                        cur.recycle()
-                        break
-                    }
-                } else {
-                    sameStreak = 0
-                }
-                prev?.recycle()
-                prev = cur
-            }
-        } finally {
-            if (prev != null && !prev.isRecycled) prev.recycle()
-        }
-        return false
-    }
-
-    // Cari ikon tanaman di grid encyclopedia (region "garden_grid").
-    // Gunakan anchor visual / posisi terakhir / level detail agar langsung scroll ke arah yang benar
-    // tanpa spam reset ke atas setiap kali mencari tanaman.
-    private suspend fun scrollFindPlant(plant: PlantDef): Boolean {
-        val tmpl = getTemplate(plant.iconAsset) ?: run {
-            Log.w(TAG, "scrollFindPlant '${plant.displayName}': template tidak ada"); return false
-        }
-        val initial = captureStable() ?: return false
-        val initGrid = regionPx("garden_grid", initial)
-        val initPos = withContext(Dispatchers.Default) { findPlantTemplate(initial, tmpl, initGrid) }
-        if (initPos != null) {
-            initial.recycle()
-            Log.d(TAG, "tap '${plant.displayName}' (langsung terlihat, 0 scroll) → (${initPos.first.toInt()},${initPos.second.toInt()})")
-            tap(initPos.first, initPos.second)
-            if (!verifyAndRetryPlantSelection(plant.displayName, initPos)) return false
-            effectiveGridOrder(plant)?.let { recordPlantOrder(plant.id, it) }
-            return true
-        }
-
-        val anchor = withContext(Dispatchers.Default) { detectVisibleAnchor(initial, plant.id, initGrid) }
-        val detailLevel = if (anchor == null) readDetailGatheringLevel(initial) else null
-        initial.recycle()
-
-        val targetOrder = effectiveGridOrder(plant)
-        val dir = chooseScrollDirection(
-            targetOrder = targetOrder,
-            visibleAnchorOrder = anchor?.second,
-            lastKnownOrder = lastKnownGridOrder,
-            targetLevel = plant.gatherLevel,
-            detailSelectedLevel = detailLevel
-        )
-        val baseOrder = anchor?.second ?: lastKnownGridOrder
-        Log.d(TAG, "arah scroll '${plant.displayName}': $dir (targetOrder=$targetOrder, anchor=${anchor?.first?.displayName}:${anchor?.second}, last=$lastKnownGridOrder, detailLv=$detailLevel)")
-
-        when (dir) {
-            ScrollDirection.DOWN -> {
-                if (scrollSweepDirection(plant, tmpl, goDown = true, maxSteps = MAX_SCROLL, baseOrder = baseOrder)) return true
-                Log.d(TAG, "'${plant.displayName}' belum ketemu di bawah -> balik arah ke ATAS")
-                if (scrollSweepDirection(plant, tmpl, goDown = false, maxSteps = MAX_SCROLL, baseOrder = baseOrder)) return true
-            }
-            ScrollDirection.UP -> {
-                if (scrollSweepDirection(plant, tmpl, goDown = false, maxSteps = MAX_SCROLL, baseOrder = baseOrder)) return true
-                Log.d(TAG, "'${plant.displayName}' belum ketemu di atas -> balik arah ke BAWAH")
-                if (scrollSweepDirection(plant, tmpl, goDown = true, maxSteps = MAX_SCROLL, baseOrder = baseOrder)) return true
-            }
-            ScrollDirection.RESET_THEN_DOWN -> {
-                scrollEncyclopediaToTop()
-                if (scrollSweepDirection(plant, tmpl, goDown = true, maxSteps = MAX_SCROLL, baseOrder = 0)) return true
-            }
-        }
-        Log.w(TAG, "scrollFindPlant '${plant.displayName}': tidak ketemu setelah sweep $dir")
-        return false
-    }
+    private suspend fun scrollFindPlant(plant: PlantDef): Boolean = plantGridFinder.scrollFindPlant(plant)
 
     // OCR layar, cari tombol lokasi di bawah header "Common Area", tap.
     private suspend fun tapLocationButton(targetCity: String): Boolean {
@@ -1020,234 +730,22 @@ class CityNavigator(
         return false
     }
 
-    /**
-     * Status layar. UNKNOWN itu penting: layar loading / kota tanpa tombol Gardening bukan berarti
-     * ada panel terbuka. Menyamakan "tidak terbaca" dengan "panel terbuka" bikin Back ditekan di
-     * layar polos → game memunculkan dialog "Leave game?".
-     */
-    private enum class ScreenState { CLEAR, PANEL_OPEN, LEAVE_DIALOG, UNKNOWN }
-
-    private fun screenStateFromId(id: UiScreenGraph.Identification): ScreenState = when {
-        id.screen == ScreenId.LEAVE_DIALOG -> ScreenState.LEAVE_DIALOG
-        id.screen == ScreenId.HUD_MAIN -> ScreenState.CLEAR
-        id.screen == ScreenId.UNKNOWN -> ScreenState.UNKNOWN
-        else -> ScreenState.PANEL_OPEN
+    /** Penutup panel — logika dipindah verbatim ke [PanelCloser] (Extract Class). */
+    private val panelCloser: PanelCloser by lazy {
+        PanelCloser(
+            captureRetry = { captureRetry() },
+            tap = tap,
+            tapFrac = tapFrac,
+            back = back,
+            ocrProvider = ocrProvider
+        )
     }
 
-    private suspend fun readScreenState(): ScreenState {
-        val ocr = ocrProvider() ?: return ScreenState.UNKNOWN
-        val shot = captureRetry() ?: return ScreenState.UNKNOWN
-        val h = shot.height.toFloat()
-        val texts = try {
-            val r = ocr.processImage(shot, includeAllConfidenceScores = true)
-            // Buang teks di pita chat SEBELUM digabung. Ini yang membuat penanda panel
-            // hanya menilai UI game, bukan obrolan pemain lain.
-            r.texts.indices.filter { i ->
-                val b = r.boxes[i].boundingRect()
-                (b.top + b.bottom) / 2f <= h * UiScreenGraph.CHAT_TOP_FRAC
-            }.map { r.texts[it] }
-        } catch (t: Throwable) {
-            Log.e(TAG, "OCR readScreenState GAGAL: ${t.message}")
-            emptyList()
-        }
-        shot.recycle()
-        val joined = texts.joinToString(" ").lowercase()
-        val id = UiScreenGraph.identify(joined)
-        return when (val st = screenStateFromId(id)) {
-            ScreenState.LEAVE_DIALOG -> {
-                Log.d(TAG, "layar = DIALOG KELUAR (penanda '${id.matchedMarker}')")
-                st
-            }
-            ScreenState.PANEL_OPEN -> {
-                Log.d(TAG, "layar = ${id.screen} (penanda '${id.matchedMarker}')")
-                st
-            }
-            ScreenState.CLEAR -> {
-                Log.d(TAG, "layar = BERSIH (penanda '${id.matchedMarker}')")
-                st
-            }
-            ScreenState.UNKNOWN -> {
-                if (texts.isEmpty())
-                    Log.w(TAG, "status layar TIDAK JELAS dan OCR TIDAK MENGEMBALIKAN TEKS SAMA SEKALI " +
-                        "- layar benar-benar polos, atau OCR gagal (lihat baris error di atas)")
-                else
-                    Log.d(TAG, "status layar TIDAK JELAS (loading?) — baca: ${texts.joinToString(" | ")}")
-                st
-            }
-        }
-    }
+    /** Status layar — didelegasikan ke [PanelCloser] (dipakai [ensureLifeMenuOpen]). */
+    private suspend fun readScreenState(): PanelCloser.ScreenState = panelCloser.readScreenState()
 
-    /** Dialog "Are you sure you want to leave the game?" → tap Cancel. JANGAN PERNAH Confirm. */
-    private suspend fun dismissLeaveDialog(): Boolean {
-        val ocr = ocrProvider() ?: return false
-        val shot = captureRetry() ?: return false
-        val res = try {
-            ocr.processImage(shot, includeAllConfidenceScores = true)
-        } catch (t: Throwable) {
-            Log.e(TAG, "OCR dialog leave GAGAL: ${t.message}")
-            shot.recycle(); return false
-        }
-        shot.recycle()
-        for (i in res.texts.indices) {
-            if (res.texts[i].lowercase().filter { it.isLetter() } != "cancel") continue
-            val r = res.boxes[i].boundingRect()
-            Log.w(TAG, "dialog LEAVE GAME muncul → tap Cancel (${(r.left + r.right) / 2},${(r.top + r.bottom) / 2})")
-            tap((r.left + r.right) / 2f, (r.top + r.bottom) / 2f)
-            delay(1200)
-            return true
-        }
-        // Fallback koordinat Cancel terkalibrasi (0.425, 0.639) jika OCR gagal baca kata "Cancel"
-        Log.w(TAG, "dialog leave game: kata Cancel tak terbaca OCR → tap fallback (0.425, 0.639)")
-        tapFrac(0.425f, 0.639f)
-        delay(1200)
-        return true
-    }
-
-    /**
-     * Tutup panel yang terlanjur terbuka menggunakan graf layar ([UiScreenGraph]) & BFS
-     * menuju [ScreenId.HUD_MAIN].
-     *
-     * ATURAN KERAS: Back HANYA ditekan kalau panel benar-benar TERBUKTI terbuka di graf.
-     * Jika layar UNKNOWN tapi ada teks terbaca (modal baru belum terdaftar), coba cari tombol
-     * tutup pink di pojok kanan atas — jangan pernah tekan Back buta di layar polos.
-     */
-    suspend fun closePanels() {
-        var prevScreen: ScreenId? = null
-        var unknownBackCount = 0
-        repeat(5) { attempt ->
-            val ocr = ocrProvider() ?: return
-            val shot = captureRetry() ?: return
-            val texts = readClosePanelOcrTexts(ocr, shot)
-            val joined = texts.joinToString(" ").lowercase()
-            val id = UiScreenGraph.identify(joined)
-
-            when (id.screen) {
-                ScreenId.HUD_MAIN -> {
-                    when (handleHudMainOverlay(shot, joined, unknownBackCount)) {
-                        PanelCloseStep.DONE, PanelCloseStep.STOP -> return
-                        PanelCloseStep.BACK_PRESSED -> unknownBackCount++
-                        PanelCloseStep.TAPPED -> {}
-                    }
-                    prevScreen = ScreenId.UNKNOWN
-                }
-                ScreenId.LEAVE_DIALOG -> {
-                    shot.recycle()
-                    dismissLeaveDialog()
-                    prevScreen = ScreenId.LEAVE_DIALOG
-                }
-                ScreenId.UNKNOWN -> {
-                    when (handleUnknownScreen(shot, texts, joined, unknownBackCount)) {
-                        PanelCloseStep.DONE, PanelCloseStep.STOP -> return
-                        PanelCloseStep.BACK_PRESSED -> unknownBackCount++
-                        PanelCloseStep.TAPPED -> {}
-                    }
-                    prevScreen = ScreenId.UNKNOWN
-                }
-                else -> {
-                    if (!recoverFromKnownScreen(shot, id, attempt, prevScreen)) return
-                    prevScreen = id.screen
-                }
-            }
-        }
-        Log.w(TAG, "panel mungkin masih terbuka setelah 5 langkah graf — garden loop akan retry sendiri")
-    }
-
-    /** Hasil satu langkah penutupan panel di [closePanels]. */
-    private enum class PanelCloseStep { DONE, STOP, TAPPED, BACK_PRESSED }
-
-    /** Baca teks OCR yang lolos filter graf untuk layar saat ini (screenshot sudah dimiliki pemanggil). */
-    private fun readClosePanelOcrTexts(ocr: OcrProcessor, shot: Bitmap): List<String> {
-        val w = shot.width.toFloat()
-        val h = shot.height.toFloat()
-        return try {
-            val r = ocr.processImage(shot, includeAllConfidenceScores = true)
-            r.texts.indices.filter { i ->
-                val b = r.boxes[i].boundingRect()
-                val cx = (b.left + b.right) / 2f
-                val cy = (b.top + b.bottom) / 2f
-                UiScreenGraph.shouldIncludeOcrBox(cx / w, cy / h, r.texts[i].lowercase())
-            }.map { r.texts[it] }
-        } catch (t: Throwable) {
-            Log.e(TAG, "OCR closePanels GAGAL: ${t.message}")
-            emptyList()
-        }
-    }
-
-    /** HUD_MAIN terdeteksi: selesai kalau bersih, kalau tidak tutup modal baru via X pink / Back. */
-    private suspend fun handleHudMainOverlay(shot: Bitmap, joined: String, unknownBackCount: Int): PanelCloseStep {
-        val unknownOverlay = UiScreenGraph.isUnknownModalCoveringHud(shot, joined)
-        if (!unknownOverlay) {
-            shot.recycle()
-            Log.d(TAG, "layar sudah bersih (HUD_MAIN), selesai")
-            return PanelCloseStep.DONE
-        }
-        val pinkClose = UiScreenGraph.findPinkCloseButton(shot)
-        shot.recycle()
-        if (pinkClose != null) {
-            Log.w(TAG, "HUD_MAIN tertutup modal baru (tombol X pink) → tap (${pinkClose.first.toInt()},${pinkClose.second.toInt()})")
-            tap(pinkClose.first, pinkClose.second)
-            delay(1200)
-            return PanelCloseStep.TAPPED
-        }
-        if (unknownBackCount < 2) {
-            Log.w(TAG, "HUD_MAIN tertutup modal baru → tekan Back aman (${unknownBackCount + 1}/2)")
-            back()
-            delay(1200)
-            return PanelCloseStep.BACK_PRESSED
-        }
-        return PanelCloseStep.STOP
-    }
-
-    /** Layar UNKNOWN: cari tombol X pink dulu; Back hanya kalau terbukti menutupi HP bar. */
-    private suspend fun handleUnknownScreen(shot: Bitmap, texts: List<String>, joined: String, unknownBackCount: Int): PanelCloseStep {
-        // Coba deteksi tombol tutup pink besar di pojok kanan atas HANYA jika ada teks UI.
-        val pinkClose = if (texts.isNotEmpty()) UiScreenGraph.findPinkCloseButton(shot) else null
-        val unknownCovering = UiScreenGraph.isUnknownModalCoveringHud(shot, joined)
-        shot.recycle()
-        if (pinkClose != null) {
-            Log.w(TAG, "panel UNKNOWN dengan tombol X pink (${pinkClose.first.toInt()},${pinkClose.second.toInt()}) → tap tutup")
-            tap(pinkClose.first, pinkClose.second)
-            delay(1200)
-            return PanelCloseStep.TAPPED
-        }
-        if (unknownCovering && unknownBackCount < 2) {
-            Log.w(TAG, "panel UNKNOWN menutupi HP bar → tekan Back aman (${unknownBackCount + 1}/2)")
-            back()
-            delay(1200)
-            return PanelCloseStep.BACK_PRESSED
-        }
-        Log.w(TAG, "status layar UNKNOWN (${texts.size} teks) → TIDAK menekan Back (hindari dialog keluar game)")
-        return PanelCloseStep.STOP
-    }
-
-    /** Layar panel terdaftar: ikuti jalur BFS terpendek menuju HUD_MAIN. Return false jika menyerah. */
-    private suspend fun recoverFromKnownScreen(
-        shot: Bitmap,
-        id: UiScreenGraph.Identification,
-        attempt: Int,
-        prevScreen: ScreenId?
-    ): Boolean {
-        shot.recycle()
-        val path = UiScreenGraph.shortestExitPath(id.screen, ScreenId.HUD_MAIN)
-        val primaryEdge = path.firstOrNull()
-        val action = if (id.screen == prevScreen) {
-            UiScreenGraph.fallbackCloseAction(id.screen) ?: primaryEdge?.action
-        } else {
-            primaryEdge?.action
-        }
-        if (action == null) {
-            Log.w(TAG, "graf tidak punya edge keluar dari ${id.screen}")
-            return false
-        }
-        Log.d(TAG, "recovery #${attempt + 1}: ${id.screen} → ${primaryEdge?.to ?: ScreenId.HUD_MAIN} via $action (penanda '${id.matchedMarker}')")
-        when (action) {
-            is UiAction.PressBack -> back()
-            is UiAction.TapFrac -> tapFrac(action.fx, action.fy)
-            is UiAction.TapWord -> dismissLeaveDialog()
-        }
-        delay(if (id.screen == ScreenId.CHARACTER_DEAD) 4500L else 1200L)
-        return true
-    }
+    /** Tutup panel yang terlanjur terbuka — delegate ke [PanelCloser.closePanels]. */
+    suspend fun closePanels() = panelCloser.closePanels()
 
     /** Panel kanan sedang mode menu (ada Life) atau mode roda skill? */
     private suspend fun isLifeMenuVisible(): Boolean {
@@ -1280,7 +778,7 @@ class CityNavigator(
             // Panah tukar cuma boleh ditekan di layar bersih. Kalau ada panel (mis. world map)
             // menutupi, koordinat panah itu jatuh DI ATAS isi panel — bisa ketap tujuan teleport.
             val st = readScreenState()
-            if (st != ScreenState.CLEAR) {
+            if (st != PanelCloser.ScreenState.CLEAR) {
                 Log.w(TAG, "layar tidak bersih ($st) → panah tukar TIDAK ditekan")
                 return false
             }
