@@ -6,7 +6,10 @@ import com.roxgarden.core.BotConfig
 import com.roxgarden.core.BotDecision
 import com.roxgarden.core.BotOrchestrator
 import com.roxgarden.core.BotPhase
+import com.roxgarden.core.CocMerchantGroup
 import com.roxgarden.daily.CarnivalScanner
+import com.roxgarden.daily.CocMissionRunner
+import com.roxgarden.daily.CocResult
 import com.roxgarden.daily.DailyMissionRunner
 import com.roxgarden.daily.GuildOrderRunner
 import com.roxgarden.daily.OdinManager
@@ -29,6 +32,7 @@ internal class ActivityJobCoordinator(
     private val handler: Handler,
     private val dailyMissionRunner: DailyMissionRunner,
     private val guildOrderRunner: GuildOrderRunner,
+    private val cocMissionRunner: CocMissionRunner,
     private val odinManager: OdinManager,
     private val carnivalScanner: CarnivalScanner,
     private val orchestrator: BotOrchestrator,
@@ -61,6 +65,8 @@ internal class ActivityJobCoordinator(
     @Volatile var dailyMissionCooldownUntilMs: Long = 0L
     @Volatile var guildOrderJob: Job? = null
     @Volatile var guildOrderCooldownUntilMs: Long = 0L
+    @Volatile var cocMissionJob: Job? = null
+    @Volatile var cocCooldownUntilMs: Long = 0L
     @Volatile var odinBurnJob: Job? = null
     @Volatile var huntMonsterJob: Job? = null
     // True saat Odin >= 8400 terdeteksi di START: gardening dijalankan dulu untuk menghabiskan
@@ -214,6 +220,64 @@ internal class ActivityJobCoordinator(
         }
     }
 
+    fun startCocMission(
+        merchantGroup: CocMerchantGroup = BotConfig.load(service).cocMerchantGroup,
+        maxOrders: Int = 10
+    ) {
+        if (isGardenPaused() || isHandlingCaptcha()) {
+            Log.w(TAG, "CoC Mission ditolak: bot sedang sibuk (paused=${isGardenPaused()} captcha=${isHandlingCaptcha()})")
+            hud("⚠ CoC ditolak, bot sibuk")
+            return
+        }
+        cancelAllActiveWork(
+            cancelOrchestrator = false,
+            cancelDaily = true,
+            cancelOdin = true,
+            cancelGuildOrder = true,
+            cancelCoc = true
+        )
+        orchestrator.setPhase(BotPhase.COC_MISSION)
+        setGardenPaused(true)
+        handler.removeCallbacks(gardenLoop())
+        cocMissionJob = scope.launch {
+            var res = CocResult(0, null, hitBlocker = false, stopReason = "init")
+            try {
+                res = cocMissionRunner.run(merchantGroup = merchantGroup, maxOrders = maxOrders)
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                Log.d(TAG, "CoC Mission dihentikan oleh user (STOP)")
+            } catch (t: Throwable) {
+                Log.e(TAG, "CoC Mission crash: ${t.javaClass.simpleName}: ${t.message}")
+                hud("💥 CoC error")
+                res = CocResult(0, null, hitBlocker = true, stopReason = t.message ?: "crash")
+            } finally {
+                cocMissionJob = null
+                if (!isRunning()) {
+                    setGardenPaused(false)
+                    orchestrator.setPhase(BotPhase.IDLE)
+                    Log.d(TAG, "=== COC MISSION dihentikan (bot OFF) ===")
+                } else {
+                    try { carnivalScanner.invalidateCache() } catch (_: Throwable) {}
+                    val remAfter = res.remainingOrders
+                    if (!res.hitBlocker && remAfter == 0) {
+                        BotConfig.markCocDoneToday(service)
+                        Log.d(TAG, "CoC Mission ditandai selesai hari ini (orders=${res.ordersCompleted}, sisa=0)")
+                    } else if (res.hitBlocker || (remAfter != null && remAfter > 0)) {
+                        // Jika mata uang habis / blocker / belum tuntas -> cooldown 60 menit supaya
+                        // orchestrator langsung lanjut ke Daily/Garden tanpa loop ketat.
+                        cocCooldownUntilMs = System.currentTimeMillis() + 60 * 60_000L
+                    }
+                    markGardenActivity()
+                    setGardenPaused(false)
+                    handler.post {
+                        if (isRunning()) launchOrchestratorDecide(isAlreadyAtGarden = false)
+                    }
+                    Log.d(TAG, "=== COC MISSION selesai (orders=${res.ordersCompleted}, sisa=${res.remainingOrders}, blocker=${res.hitBlocker}, reason=${res.stopReason}), evaluasi ulang ===")
+                }
+                floatingControl()?.refreshState()
+            }
+        }
+    }
+
     /**
      * Jalankan pembakaran Odin ke monster (Recommended Training Points).
      * Mengikuti kontrak pause/resume yang sama dengan startDailyMission().
@@ -281,7 +345,8 @@ internal class ActivityJobCoordinator(
         cancelDaily: Boolean = true,
         cancelOdin: Boolean = true,
         cancelHunt: Boolean = true,
-        cancelGuildOrder: Boolean = true
+        cancelGuildOrder: Boolean = true,
+        cancelCoc: Boolean = true
     ) {
         bumpLoopGeneration()
         handler.removeCallbacks(gardenLoop())
@@ -308,6 +373,10 @@ internal class ActivityJobCoordinator(
             guildOrderJob?.cancel()
             guildOrderJob = null
         }
+        if (cancelCoc) {
+            cocMissionJob?.cancel()
+            cocMissionJob = null
+        }
         if (cancelOrchestrator) {
             orchestratorJob?.cancel()
             orchestratorJob = null
@@ -331,6 +400,7 @@ internal class ActivityJobCoordinator(
                     is BotDecision.BurnOdin -> executeBurnOdinDecision(decision)
                     is BotDecision.RunDailyMission -> executeDailyMissionDecision(decision)
                     is BotDecision.RunGuildOrders -> executeGuildOrdersDecision(decision)
+                    is BotDecision.RunCocMission -> executeCocMissionDecision(decision)
                     is BotDecision.HuntMonster -> executeHuntDecision(decision)
                     is BotDecision.StartGardening ->
                         if (executeGardeningDecision(decision)) return@launch
@@ -383,6 +453,16 @@ internal class ActivityJobCoordinator(
         setGardenPaused(false)
         handler.post {
             if (isRunning()) startGuildOrders(decision.remaining)
+        }
+    }
+
+    private suspend fun executeCocMissionDecision(decision: BotDecision.RunCocMission) {
+        atMonsterSpot = false
+        try { odinManager.ensureAutoFightOff() } catch (_: Throwable) {}
+        orchestrator.setPhase(BotPhase.COC_MISSION)
+        setGardenPaused(false)
+        handler.post {
+            if (isRunning()) startCocMission(decision.merchantGroup)
         }
     }
 

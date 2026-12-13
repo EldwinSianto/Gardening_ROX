@@ -18,6 +18,7 @@ import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.roxgarden.core.BotConfig
+import com.roxgarden.core.CocMerchantGroup
 import com.roxgarden.garden.PlantCatalog
 import com.roxgarden.garden.PlantConfig
 import com.roxgarden.garden.PlantDef
@@ -34,8 +35,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cbAutoOdin: CheckBox
     private lateinit var cbAutoDaily: CheckBox
     private lateinit var cbAutoGuildOrder: CheckBox
+    private lateinit var cbAutoCoc: CheckBox
     private lateinit var cbAutoGarden: CheckBox
     private lateinit var cbAutoHunt: CheckBox
+    private lateinit var btnCocMerchantGroup: Button
     private lateinit var btnMonsterSlot: Button
     private lateinit var projectionManager: MediaProjectionManager
 
@@ -117,6 +120,13 @@ class MainActivity : AppCompatActivity() {
             text = "📜 Auto Guild Orders (via Carnival, beli Zeny)"
             setOnCheckedChangeListener { _, isChecked -> BotConfig.setEnableGuildOrders(this@MainActivity, isChecked) }
         }
+        cbAutoCoc = CheckBox(this).apply {
+            text = "🪙 Auto CoC Mission (Quick Complete semua order)"
+            setOnCheckedChangeListener { _, isChecked -> BotConfig.setEnableCoc(this@MainActivity, isChecked) }
+        }
+        btnCocMerchantGroup = Button(this).apply {
+            setOnClickListener { showCocMerchantPickerDialog() }
+        }
         cbAutoGarden = CheckBox(this).apply {
             text = "🌱 Auto Gardening"
             setOnCheckedChangeListener { _, isChecked -> BotConfig.setEnableGardening(this@MainActivity, isChecked) }
@@ -138,9 +148,11 @@ class MainActivity : AppCompatActivity() {
             p.addView(cbAutoOdin, idx + 1)
             p.addView(cbAutoDaily, idx + 2)
             p.addView(cbAutoGuildOrder, idx + 3)
-            p.addView(cbAutoGarden, idx + 4)
-            p.addView(cbAutoHunt, idx + 5)
-            p.addView(btnMonsterSlot, idx + 6)
+            p.addView(cbAutoCoc, idx + 4)
+            p.addView(btnCocMerchantGroup, idx + 5)
+            p.addView(cbAutoGarden, idx + 6)
+            p.addView(cbAutoHunt, idx + 7)
+            p.addView(btnMonsterSlot, idx + 8)
         }
         syncBotSettingsUi()
 
@@ -309,9 +321,28 @@ class MainActivity : AppCompatActivity() {
         cbAutoOdin.isChecked = cfg.enableOdinBurn
         cbAutoDaily.isChecked = cfg.enableDailyMission
         cbAutoGuildOrder.isChecked = cfg.enableGuildOrders
+        cbAutoCoc.isChecked = cfg.enableCoc
+        btnCocMerchantGroup.text = "🪙 Grup CoC: ${cfg.cocMerchantGroup.displayName}"
         cbAutoGarden.isChecked = cfg.enableGardening
         cbAutoHunt.isChecked = cfg.enableIdleHunt
         btnMonsterSlot.text = "⚔ Slot Monster Odin: Kartu #${cfg.monsterSlotIndex + 1}"
+    }
+
+    private fun showCocMerchantPickerDialog() {
+        val groups = CocMerchantGroup.values()
+        val labels = groups.map { it.displayName }.toTypedArray()
+        val currentIdx = groups.indexOf(BotConfig.load(this).cocMerchantGroup).coerceAtLeast(0)
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Pilih Merchant Group CoC")
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                val chosen = groups[which]
+                BotConfig.setCocMerchantGroup(this, chosen)
+                btnCocMerchantGroup.text = "🪙 Grup CoC: ${chosen.displayName}"
+                tvStatus.text = "Grup CoC: ${chosen.displayName}"
+                dialog.dismiss()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

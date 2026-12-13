@@ -19,6 +19,7 @@ enum class ScreenId {
     MISSION_BOARD,
     GUILD_ORDER,
     GUILD_ORDER_SUBMIT_ITEM,
+    COC_MERCHANT_LIST,
     WORLD_MAP,
     ODIN_BLESSING,
     ODIN_TRAINING_POINTS,
@@ -328,6 +329,22 @@ object UiScreenGraph {
             closeEdges = listOf(
                 UiEdge(ScreenId.HUD_MAIN, UiAction.PressBack),
                 UiEdge(ScreenId.HUD_MAIN, UiAction.TapFrac(0.914f, 0.078f, "GuildOrder:x"))
+            )
+        ),
+        // Panel Merchant Group List untuk Chamber of Commerce (CoC Mission).
+        // Terverifikasi live (1280x720): tombol tutup X pink di (1242,46) = (0.970, 0.064).
+        ScreenNode(
+            id = ScreenId.COC_MERCHANT_LIST,
+            priority = 85,
+            markers = listOf(
+                "merchant group list",
+                "remaining number of orders",
+                "remaining orders"
+            ),
+            isRecoverablePanel = true,
+            closeEdges = listOf(
+                UiEdge(ScreenId.HUD_MAIN, UiAction.TapFrac(0.970f, 0.064f, "CocMerchantList:x")),
+                UiEdge(ScreenId.HUD_MAIN, UiAction.PressBack)
             )
         ),
         // Terverifikasi live: 2-level stack: World Map -> BACK -> Region Map -> BACK -> HUD_MAIN.

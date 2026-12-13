@@ -269,6 +269,7 @@ class CarnivalScanner(
 
         val joined = norm(res.texts.joinToString(" "))
         val panelOpen = joined.contains("missionboard") ||
+            joined.contains("cocmission") ||
             joined.contains("chamberofcommerce") ||
             joined.contains("carnival") ||
             joined.contains("guildorder") ||
@@ -322,11 +323,11 @@ class CarnivalScanner(
             cardY = mbY
         )
 
-        // 2. Chamber of Commerce (CoC) — deteksi kartu & hitungannya untuk Fase 4
+        // 2. Chamber of Commerce (CoC) — label di Carnival ROX adalah "COC Mission"
         var cocX: Float? = null; var cocY: Float? = null
         for (i in res.texts.indices) {
             val n = norm(res.texts[i])
-            if (n.contains("chamberofcommerce") || n.contains("chamber") || n.contains("commerce")) {
+            if (n.contains("cocmission") || n.contains("chamberofcommerce") || n.contains("chamber") || n.contains("commerce")) {
                 val r = res.boxes[i].boundingRect()
                 val cx = (r.left + r.right) / 2f
                 val cy = (r.top + r.bottom) / 2f
