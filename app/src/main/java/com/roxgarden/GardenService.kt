@@ -101,7 +101,34 @@ class GardenService : AccessibilityService() {
             this
         }
     }
-    private val screenshotExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val screenCapturer by lazy {
+        ScreenCapturer(
+            context = this,
+            gamePackage = GAME_PACKAGE,
+            perf = perf,
+            getGameDisplayId = { gameDisplayId },
+            setGameDisplayId = { gameDisplayId = it },
+            getScreenWidth = { screenWidth },
+            getScreenHeight = { screenHeight },
+            onCanonicalSize = { cw, ch, rw, rh ->
+                touchDispatcher.updateFromCaptureSize(rw, rh)
+                screenWidth = cw
+                screenHeight = ch
+            },
+            isHudShowing = { botHud?.isShowing == true },
+            floatingMaskRectFrac = { floatingControl?.maskRectFrac() },
+            onStatsHud = { line -> botHud?.stats(line) },
+            isWatchOverlayActive = { debugOverlay?.isWatching == true },
+            suppressWatchOverlay = { debugOverlay?.suppressForCapture() },
+            restoreWatchOverlay = { debugOverlay?.restoreAfterCapture() },
+            takeScreenshotApi = { id, exec, cb ->
+                if (Build.VERSION.SDK_INT >= 30) takeScreenshot(id, exec, cb)
+            }
+        )
+    }
+
+    private fun hasRoot(): Boolean = screenCapturer.hasRoot()
+    private fun frameVariance(b: Bitmap): Double = screenCapturer.frameVariance(b)
 
     /** Cari display yang menampilkan game. Perlu flagRetrieveInteractiveWindows. */
     private fun refreshGameDisplay() {
@@ -125,281 +152,6 @@ class GardenService : AccessibilityService() {
         } catch (t: Throwable) {
             Log.w(TAG, "refreshGameDisplay error: ${t.message}")
         }
-    }
-
-    // ── ROOT CAPTURE (MuMu multi-tab) ──────────────────────────────────────
-    // takeScreenshot()/MediaProjection sering blank di display tab MuMu (display privat, churn id).
-    // Root `screencap -d <physicalId>` TERBUKTI bisa memotret display game. Probe deterministik:
-    // dumpsys activity → logical display yang punya task game; dumpsys display → map ke physical id.
-    private data class GameDisplay(val physId: Long, val logicalId: Int)
-    @Volatile private var rootDisplay: GameDisplay? = null
-
-    // Cek root SEKALI. Tanpa guard ini, device non-root (cloud phone) memanggil `su` yang gagal
-    // di TIAP iterasi loop — buang ~detik per capture cuma untuk exception.
-    @Volatile private var rootAvailable: Boolean? = null
-    private fun hasRoot(): Boolean {
-        rootAvailable?.let { return it }
-        val ok = try {
-            rootExec("id")?.toString(Charsets.UTF_8)?.contains("uid=0") == true
-        } catch (_: Throwable) { false }
-        rootAvailable = ok
-        Log.d(TAG, if (ok) "root tersedia — pakai screencap" else "root TIDAK tersedia — pakai screenshot API")
-        return ok
-    }
-
-    private fun rootExec(cmd: String): ByteArray? {
-        var p: Process? = null
-        return try {
-            p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-            val out = p.inputStream.readBytes()
-            p.waitFor()
-            if (out.isNotEmpty()) out else null
-        } catch (t: Throwable) {
-            Log.w(TAG, "rootExec gagal: ${t.message}"); null
-        } finally {
-            // WAJIB tutup pipe + destroy — kalau tidak, tiap capture bocor 3 fd + resource native
-            p?.let {
-                try { it.inputStream.close() } catch (_: Throwable) {}
-                try { it.outputStream.close() } catch (_: Throwable) {}
-                try { it.errorStream.close() } catch (_: Throwable) {}
-                try { it.destroy() } catch (_: Throwable) {}
-            }
-        }
-    }
-
-    // ── SHELL ROOT PERSISTEN ───────────────────────────────────────────────
-    // rootExec() mem-fork proses `su` BARU tiap capture (fork + exec + transisi SELinux). Di loop
-    // panen capture terjadi 5-6× per siklus, jadi ongkos itu dibayar terus-menerus. Shell ini
-    // dibuka sekali, perintah dikirim lewat stdin.
-    //
-    // Output screencap sengaja TIDAK dialirkan lewat stdout shell: satu byte meleset akan men-
-    // desync stream SELAMANYA, dan device target tanpa adb mustahil didiagnosa kalau itu terjadi.
-    // Gantinya screencap menulis ke /dev (tmpfs = RAM, bukan disk) dan shell hanya membalas satu
-    // baris "OK" — tiap capture berdiri sendiri, desync mustahil.
-    private val CAP_TMP = "/dev/roxgarden_cap.raw"
-    private val ROOT_CAPTURE_TIMEOUT_MS = 5000L
-    private var rootShell: Process? = null
-    private var rootShellOut: java.io.Writer? = null
-    private var rootShellIn: java.io.BufferedReader? = null
-
-    private fun closeRootShell() {
-        // Matikan proses `su` duluan agar pipe segera EOF dan readLine() lepas sebelum stream ditutup.
-        try { rootShell?.destroyForcibly() } catch (_: Throwable) {}
-        try { rootShellOut?.close() } catch (_: Throwable) {}
-        try { rootShellIn?.close() } catch (_: Throwable) {}
-        rootShellOut = null; rootShellIn = null; rootShell = null
-    }
-
-    private fun rootShellReady(): Boolean {
-        rootShell?.let { p ->
-            // exitValue() melempar selama proses masih hidup — itulah cara cek "masih jalan".
-            val alive = try { p.exitValue(); false } catch (_: IllegalThreadStateException) { true }
-            if (alive) return true
-            Log.w(TAG, "shell root mati → buka ulang")
-            closeRootShell()
-        }
-        return try {
-            val np = Runtime.getRuntime().exec(arrayOf("su"))
-            rootShell = np
-            rootShellOut = java.io.OutputStreamWriter(np.outputStream)
-            rootShellIn = java.io.BufferedReader(java.io.InputStreamReader(np.inputStream))
-            Log.d(TAG, "shell root persisten dibuka")
-            true
-        } catch (t: Throwable) {
-            Log.w(TAG, "shell root gagal dibuka: ${t.message}")
-            closeRootShell(); false
-        }
-    }
-
-    // Buffer raw dipakai ulang: framebuffer 1080p = 8.3MB, dan readBytes() lama menumbuhkan
-    // buffer dengan doubling (~4 realokasi + copy 8MB tiap frame). Panjang efektif dikembalikan
-    // terpisah karena buffer boleh lebih besar dari isi file.
-    private var rawBuf: ByteArray? = null
-
-    private fun rootShellCapture(physId: Long): Pair<ByteArray, Int>? {
-        if (!rootShellReady()) return null
-        val out = rootShellOut ?: return null
-        val inp = rootShellIn ?: return null
-        return try {
-            // chmod tiap kali: `>` mempertahankan mode file yang sudah ada, tapi file bisa saja
-            // baru dibuat (reboot / /dev bersih) — sekali lewat, app selamanya tak bisa membacanya.
-            out.write("screencap -d $physId > $CAP_TMP 2>/dev/null; chmod 666 $CAP_TMP; echo OK\n")
-            out.flush()
-            val line = RootTouchInjector.readLineWithTimeout(inp, ROOT_CAPTURE_TIMEOUT_MS) { closeRootShell() }
-            if (line?.trim() != "OK") {
-                Log.w(TAG, "capture via shell persisten timeout/gagal (>${ROOT_CAPTURE_TIMEOUT_MS}ms) → restart shell")
-                closeRootShell()
-                return null
-            }
-            val f = java.io.File(CAP_TMP)
-            val len = f.length().toInt()
-            if (len < 16) return null
-            val buf = rawBuf?.takeIf { it.size >= len } ?: ByteArray(len).also { rawBuf = it }
-            java.io.FileInputStream(f).use { ins ->
-                var off = 0
-                while (off < len) {
-                    val n = ins.read(buf, off, len - off)
-                    if (n <= 0) break
-                    off += n
-                }
-                if (off < len) return null
-            }
-            buf to len
-        } catch (t: Throwable) {
-            Log.w(TAG, "capture via shell persisten gagal: ${t.message}")
-            closeRootShell(); null
-        }
-    }
-
-    // Bitmap full-res dipakai ulang antar capture — alokasi 8.3MB per frame bikin GC churn berat.
-    // TIDAK dipakai ulang kalau tingginya sudah kanonik: di kasus itu toCanonical mengembalikan
-    // bitmap INI apa adanya, pemanggil me-recycle-nya, dan capture berikutnya akan memakai bitmap
-    // mati. Device 720p asli toh tidak menjalankan pass skala, jadi tidak ada yang hilang.
-    private var fullResCache: Bitmap? = null
-    private fun fullResBitmap(w: Int, h: Int): Bitmap {
-        if (h == CANON_H) return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val c = fullResCache
-        if (c != null && !c.isRecycled && c.width == w && c.height == h) return c
-        if (c != null && !c.isRecycled) c.recycle()
-        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { fullResCache = it }
-    }
-
-    /** Recycle yang aman untuk hasil rootScreencap — bitmap cache tidak boleh ikut mati. */
-    private fun releaseFullRes(b: Bitmap) {
-        if (b !== fullResCache && !b.isRecycled) b.recycle()
-    }
-
-    /** Variance luminance dari framebuffer MENTAH (RGBA_8888) — sampling tiap 32 piksel. */
-    private fun rawVariance(raw: ByteArray, offset: Int, w: Int, h: Int): Double {
-        val step = 32
-        var sum = 0.0; var sumSq = 0.0; var n = 0
-        var y = 0
-        while (y < h) {
-            val rowBase = offset + y * w * 4
-            var x = 0
-            while (x < w) {
-                val i = rowBase + x * 4
-                val lum = ((raw[i].toInt() and 0xff) +
-                           (raw[i + 1].toInt() and 0xff) +
-                           (raw[i + 2].toInt() and 0xff)) / 3.0
-                sum += lum; sumSq += lum * lum; n++
-                x += step
-            }
-            y += step
-        }
-        if (n == 0) return 0.0
-        val mean = sum / n
-        return sumSq / n - mean * mean
-    }
-
-    // Variance frame terakhir, dihitung dari byte mentah saat capture — menggantikan ~2000
-    // panggilan JNI getPixel() pada bitmap jadi. Dibaca oleh captureScreen untuk deteksi blank.
-    @Volatile private var lastRawVariance = 0.0
-
-    // screencap raw: header 12/16 byte (w,h,format[,colorspace] LE) + piksel RGBA_8888
-    private fun rootScreencap(physId: Long): Bitmap? {
-        // Jalur cepat: shell persisten + tmpfs. Gagal → fallback ke fork per-capture (jalur lama).
-        val fast = rootShellCapture(physId)
-        val raw: ByteArray
-        val len: Int
-        if (fast != null) {
-            raw = fast.first; len = fast.second
-        } else {
-            val legacy = rootExec("screencap -d $physId") ?: return null
-            raw = legacy; len = legacy.size
-        }
-        if (len < 16) return null
-        fun i32(off: Int) = (raw[off].toInt() and 0xff) or ((raw[off + 1].toInt() and 0xff) shl 8) or
-            ((raw[off + 2].toInt() and 0xff) shl 16) or ((raw[off + 3].toInt() and 0xff) shl 24)
-        val w = i32(0); val h = i32(4)
-        if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return null
-        val need = w * h * 4
-        val offset = when {
-            len - 16 >= need -> 16
-            len - 12 >= need -> 12
-            else -> return null
-        }
-        lastRawVariance = rawVariance(raw, offset, w, h)
-        return try {
-            val bmp = fullResBitmap(w, h)
-            bmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(raw, offset, need))
-            bmp
-        } catch (t: Throwable) { null }
-    }
-
-    /** Cari display game: dumpsys activity (logical id yg punya task game) + dumpsys display (map physical). */
-    private fun probeGameDisplayRoot(): GameDisplay? {
-        val act = rootExec("dumpsys activity activities")?.toString(Charsets.UTF_8) ?: return null
-        var logical = -1
-        for (m in Regex("""Display #(\d+)""").findAll(act)) {
-            val start = m.range.first
-            val end = Regex("""Display #\d+""").find(act, m.range.last + 1)?.range?.first ?: act.length
-            if (act.substring(start, end).contains(GAME_PACKAGE)) {
-                logical = m.groupValues[1].toInt(); break
-            }
-        }
-        if (logical < 0) { Log.w(TAG, "probe: game tidak ditemukan di display mana pun"); return null }
-
-        val disp = rootExec("dumpsys display")?.toString(Charsets.UTF_8) ?: return null
-        val m = Regex("""mUniqueId=local:(\d+)\s*[\s\S]{0,120}?mCurrentLayerStack=$logical\b""").find(disp)
-        if (m == null) { Log.w(TAG, "probe: physical id utk logical $logical tidak ketemu"); return null }
-        val phys = m.groupValues[1].toLong()
-        Log.d(TAG, "probe: game di logical=$logical physical=$phys")
-        return GameDisplay(phys, logical)
-    }
-
-    // Variance luminance (sampling kasar) — frame blank/hitam ≈ 0, layar game tinggi.
-    private fun frameVariance(b: Bitmap): Double {
-        val step = 32
-        var sum = 0.0; var sumSq = 0.0; var n = 0
-        var y = 0
-        while (y < b.height) {
-            var x = 0
-            while (x < b.width) {
-                val p = b.getPixel(x, y)
-                val lum = ((p shr 16 and 0xff) + (p shr 8 and 0xff) + (p and 0xff)) / 3.0
-                sum += lum; sumSq += lum * lum; n++
-                x += step
-            }
-            y += step
-        }
-        if (n == 0) return 0.0
-        val mean = sum / n
-        return sumSq / n - mean * mean
-    }
-
-    /** Screenshot display tertentu via API accessibility (API 30+). BLOCKING — panggil dari background. */
-    private fun captureViaScreenshot(displayId: Int): Bitmap? {
-        if (Build.VERSION.SDK_INT < 30) return null
-        val latch = java.util.concurrent.CountDownLatch(1)
-        var out: Bitmap? = null
-        try {
-            takeScreenshot(displayId, screenshotExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(res: ScreenshotResult) {
-                        try {
-                            val hw = Bitmap.wrapHardwareBuffer(res.hardwareBuffer, res.colorSpace)
-                            out = hw?.copy(Bitmap.Config.ARGB_8888, true)   // mutable: perlu utk maskHud
-                            hw?.recycle()
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "screenshot convert error: ${t.message}")
-                        } finally {
-                            try { res.hardwareBuffer.close() } catch (_: Throwable) {}
-                        }
-                        latch.countDown()
-                    }
-                    override fun onFailure(errorCode: Int) {
-                        // errorCode 3 = interval terlalu rapat (min ~333ms antar screenshot)
-                        Log.w(TAG, "takeScreenshot display=$displayId gagal code=$errorCode")
-                        latch.countDown()
-                    }
-                })
-        } catch (t: Throwable) {
-            Log.w(TAG, "takeScreenshot error: ${t.message}")
-            return null
-        }
-        latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
-        return out
     }
 
     // ── MULTI-PLANT (CITY NAV) — pilihan tanaman terurut prioritas + lokasi sekarang ──
@@ -1233,20 +985,9 @@ class GardenService : AccessibilityService() {
     // Debug overlay
     private var debugOverlay: DebugOverlayManager? = null
 
-    // MediaProjection
-    private var mediaProjection: MediaProjection? = null
-    private var imageReader: ImageReader? = null
-    private var virtualDisplay: VirtualDisplay? = null
+    // Ukuran layar kanonik (default 1280×720, diperbarui oleh ScreenCapturer)
     private var screenWidth = 1280
     private var screenHeight = 720
-    private val SCREEN_DENSITY = 320
-
-    // ── NORMALISASI RESOLUSI ────────────────────────────────────────────────
-    // Semua template dicrop di 1280×720 dan SSD mencocokkan piksel 1:1 — di resolusi lain match
-    // gagal TOTAL (bukan meleset). Maka semua analisis (template/OCR/region/captcha) bekerja di
-    // ruang KANONIK tinggi 720: capture di-scale ke sini (screenWidth/Height = dimensi kanonik),
-    // dan performTap/performSwipe memetakan koordinat kanonik balik ke resolusi asli display.
-    private val CANON_H = 720
 
     private fun updateRealDisplaySize() = touchDispatcher.updateRealDisplaySize()
 
@@ -1280,51 +1021,6 @@ class GardenService : AccessibilityService() {
     private fun hud(text: String) {
         lastHudText = text
         botHud?.status(text)
-    }
-
-    /**
-     * Tutup area panel HUD dan popup melayang dengan hitam di frame capture — bot TIDAK BOLEH
-     * membaca overlay-nya sendiri (teks status HUD atau label tombol popup bisa match fuzzy OCR).
-     * Bitmap dari beberapa jalur bisa immutable → gagal mask cuma di-log, bukan fatal.
-     */
-    private fun maskHud(b: Bitmap) {
-        val hudOn = botHud?.isShowing == true
-        val floatRect = floatingControl?.maskRectFrac()
-        if (!hudOn && floatRect == null) return
-        try {
-            val c = Canvas(b)
-            val paint = Paint().apply { color = Color.BLACK }
-            if (hudOn) {
-                c.drawRect(0f, b.height * BotHud.MASK_Y, b.width * BotHud.MASK_X, b.height.toFloat(), paint)
-            }
-            if (floatRect != null) {
-                c.drawRect(
-                    b.width * floatRect[0], b.height * floatRect[1],
-                    b.width * floatRect[2], b.height * floatRect[3],
-                    paint
-                )
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "maskHud gagal (bitmap immutable?): ${t.message}")
-        }
-    }
-
-    /** Scale capture ke tinggi kanonik 720 (aspect dipertahankan). Set dimensi real + kanonik. */
-    private fun toCanonical(b: Bitmap): Bitmap {
-        touchDispatcher.updateFromCaptureSize(b.width, b.height)
-        if (b.height == CANON_H) {
-            screenWidth = b.width; screenHeight = b.height
-            return b
-        }
-        val w = Math.round(b.width * CANON_H.toFloat() / b.height)
-        // Bilinear (filter=true) WAJIB dipertahankan: template orb adalah aset yang dicrop di
-        // 1280×720 dan dicocokkan SSD dengan ambang keras. Downscale nearest-neighbour
-        // menghasilkan piksel berbeda → SSD naik → orb gagal match diam-diam.
-        val scaled = Bitmap.createScaledBitmap(b, w, CANON_H, true)
-        // b bisa jadi bitmap cache full-res yang dipakai ulang capture berikutnya — jangan recycle.
-        if (scaled !== b && b !== fullResCache) b.recycle()
-        screenWidth = scaled.width; screenHeight = scaled.height
-        return scaled
     }
 
     // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
@@ -1533,13 +1229,11 @@ class GardenService : AccessibilityService() {
         handler.removeCallbacks(gardenLoop)
         debugOverlay?.hide()
         botHud?.hide()
-        mediaProjection?.stop()
-        virtualDisplay?.release()
-        imageReader?.close()
+        screenCapturer.releaseMediaProjection()
         // Tutup captchaOcrProcessor duluan (peminjam sesi det+cls) baru ocrProcessor utama (pemilik).
         captchaOcrProcessor?.close()
         ocrProcessor?.close()
-        mediaProjection = null; imageReader = null; virtualDisplay = null; ocrProcessor = null; captchaOcrProcessor = null; ocrReady = false
+        ocrProcessor = null; captchaOcrProcessor = null; ocrReady = false
         stopForeground(true)
         floatingControl?.refreshState()
         Log.d(TAG, "Stopped")
@@ -1785,33 +1479,12 @@ class GardenService : AccessibilityService() {
         try { unregisterReceiver(guildOrderReceiver) } catch (_: Throwable) {}    // GUILD ORDER (removable)
         // Shell root persisten hidup selama service — tanpa ini prosesnya menggantung setelah
         // service mati (dan `su` yatim tetap memegang fd).
-        closeRootShell()
+        screenCapturer.destroy()
         rootTouch.close()
-        fullResCache?.let { if (!it.isRecycled) it.recycle() }
-        fullResCache = null
-        rawBuf = null
         super.onDestroy()
     }
 
-    // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-    // MEDIA PROJECTION
-    // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-
-    private fun setupMediaProjection(data: Intent) {
-        try {
-            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mediaProjection = manager.getMediaProjection(Activity.RESULT_OK, data)
-            imageReader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 2)
-            virtualDisplay = mediaProjection?.createVirtualDisplay(
-                "RoxGarden", screenWidth, screenHeight, SCREEN_DENSITY,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                imageReader?.surface, null, null
-            )
-            Log.d(TAG, "MediaProjection setup selesai")
-        } catch (e: Exception) {
-            Log.e(TAG, "MediaProjection setup gagal: ${e.message}")
-        }
-    }
+    private fun setupMediaProjection(data: Intent) = screenCapturer.setupMediaProjection(data)
 
     private fun buildNotification(): Notification {
         val channelId = "roxgarden_channel"
@@ -1872,8 +1545,6 @@ class GardenService : AccessibilityService() {
         )
     }
 
-    @Volatile private var lastCaptureSource = "-"
-
     // Instrumentasi timing — sebelum ini tidak ada satu pun pengukuran di kode, jadi semua
     // konstanta delay adalah tebakan. Dibaca lewat HUD (baris bawah) & dialog DIAGNOSA.
     val perf = PerfStats()
@@ -1904,7 +1575,7 @@ class GardenService : AccessibilityService() {
                     sb.appendLine("  Root ada tapi screencap gagal — cek apakah su benar-benar di-grant untuk RoxGarden")
             } else {
                 val varc = frameVariance(bmp)
-                sb.appendLine("Capture: OK via $lastCaptureSource")
+                sb.appendLine("Capture: OK via ${screenCapturer.lastCaptureSource}")
                 sb.appendLine("  kanonik ${bmp.width}×${bmp.height}, variance=${"%.0f".format(varc)}" +
                     if (varc < 1.0) " ← LAYAR BLANK (capture jalan tapi isinya kosong)" else "")
                 val ocr = ocrProcessor
@@ -1925,7 +1596,7 @@ class GardenService : AccessibilityService() {
             sb.appendLine("Carnival: ${carnivalScanner.lastSummary()}")
             // Timing per langkah — di device tanpa adb ini pengganti logcat untuk menilai
             // di mana waktu siklus sebenarnya habis.
-            sb.appendLine("Shell root persisten: ${if (rootShell != null) "AKTIF" else "tidak (pakai fork per-capture)"}")
+            sb.appendLine("Shell root persisten: ${if (screenCapturer.isRootShellOpen) "AKTIF" else "tidak (pakai fork per-capture)"}")
             sb.appendLine("Jalur tap: ${rootTouch.statusSummary(root, gameDisplayId)}")
             sb.appendLine("Timing per langkah:")
             sb.appendLine(perf.report())
@@ -1941,100 +1612,9 @@ class GardenService : AccessibilityService() {
         }
     }
 
-    /**
-     * Pembungkus berinstrumen — SEMUA pemanggil lewat sini, jadi biaya capture (jalur mana pun
-     * yang menang) selalu tercatat. Capture gagal tidak dicatat: durasinya bukan biaya normal
-     * dan akan merusak EMA yang dipakai kompensasi latensi.
-     */
-    private fun captureScreen(): Bitmap? {
-        val t0 = System.currentTimeMillis()
-        val b = captureScreenRaw()
-        if (b != null) {
-            perf.record(PerfStats.CAP, System.currentTimeMillis() - t0)
-            botHud?.stats(perf.hudLine())
-        }
-        return b
-    }
+    private fun captureScreen(): Bitmap? = screenCapturer.captureScreen()
 
-    /**
-     * Capture DISERIALKAN. Jalur root sekarang berbagi tiga state: buffer raw, bitmap full-res
-     * cache, dan shell persisten. Sebelumnya tiap capture mengalokasikan sendiri, jadi dua capture
-     * bersamaan cuma boros memori; dengan reuse, dua capture bersamaan bisa saling menimpa piksel
-     * di tengah pass skala atau men-desync handshake shell. Loop utama, scheduleAfterTap, sentinel
-     * maturity, dan handleCaptcha memang sudah saling mengunci lewat flag — lock ini penjaga
-     * terakhir, dan di jalur normal tidak menambah latensi karena tidak pernah ada kontensi.
-     */
-    private val captureLock = Any()
-
-    private fun captureScreenRaw(): Bitmap? = synchronized(captureLock) {
-        // Overlay WATCH menggambar kotak tepat di atas area yang dianalisis, dan bot
-        // memotret layarnya sendiri — jadi overlay harus lepas dari layar dulu. Tanpa ini
-        // alat debugnya sendiri yang membuat bot gagal, dan hasil pengamatannya berbohong.
-        // Saat mode watch mati, cabang ini tidak berbiaya apa pun.
-        val ov = debugOverlay
-        if (ov?.isWatching != true) return@synchronized captureScreenLocked()
-        ov.suppressForCapture()
-        try { captureScreenLocked() } finally { ov.restoreAfterCapture() }
-    }
-
-    private fun captureScreenLocked(): Bitmap? {
-        // 0. PRIMER: root screencap physical display game (satu-satunya yang andal di MuMu multi-tab).
-        //    BLOCKING — semua pemanggil sudah di background thread. Dilewati kalau tidak ada root.
-        if (hasRoot()) {
-            var gd = rootDisplay
-            if (gd == null) {
-                gd = probeGameDisplayRoot()
-                if (gd != null) { rootDisplay = gd; gameDisplayId = gd.logicalId }
-            }
-            if (gd != null) {
-                var b = rootScreencap(gd.physId)
-                if (b != null && lastRawVariance < 1.0) {
-                    // frame blank — display game pindah (MuMu recreate saat ganti tab) → probe ulang
-                    releaseFullRes(b); b = null
-                    val fresh = probeGameDisplayRoot()
-                    if (fresh != null) {
-                        rootDisplay = fresh; gameDisplayId = fresh.logicalId
-                        b = rootScreencap(fresh.physId)
-                    }
-                }
-                if (b != null) {
-                    lastCaptureSource = "root screencap"
-                    return toCanonical(b).also { maskHud(it) }
-                }
-            }
-        }
-        // 1. Fallback: screenshot API per-display
-        if (Build.VERSION.SDK_INT >= 30) {
-            val b = captureViaScreenshot(gameDisplayId)
-            if (b != null) {
-                lastCaptureSource = "screenshot API"
-                return toCanonical(b).also { maskHud(it) }
-            }
-        }
-        // 2. Fallback terakhir: MediaProjection (kalau di-grant & masih hidup).
-        // Bitmap-nya SUDAH berukuran kanonik (reader dibuat 1280×720; VirtualDisplay men-scale
-        // mirror-nya) — jangan lewat toCanonical, dimensi real diambil dari updateRealDisplaySize().
-        val reader = imageReader ?: return null
-        val image = reader.acquireLatestImage() ?: return null
-        lastCaptureSource = "MediaProjection"
-        return try {
-            val planes = image.planes
-            val buffer = planes[0].buffer
-            val pixelStride = planes[0].pixelStride
-            val rowStride = planes[0].rowStride
-            val rowPadding = rowStride - pixelStride * screenWidth
-            val bitmapWidth = screenWidth + rowPadding / pixelStride
-            val bitmap = Bitmap.createBitmap(bitmapWidth, screenHeight, Bitmap.Config.ARGB_8888)
-            bitmap.copyPixelsFromBuffer(buffer)
-            (if (rowPadding > 0) Bitmap.createBitmap(bitmap, 0, 0, screenWidth, screenHeight)
-             else bitmap).also { maskHud(it) }
-        } catch (e: Exception) {
-            Log.e(TAG, "captureScreen error: ${e.message}")
-            null
-        } finally {
-            image.close()
-        }
-    }
+    private fun captureScreenRaw(): Bitmap? = screenCapturer.captureScreenRaw()
 
     // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
     // MAIN LOOP â€" flow mirip Python
@@ -2669,7 +2249,7 @@ class GardenService : AccessibilityService() {
                         // Atau display game pindah (MuMu recreate display saat ganti tab) →
                         // paksa probe ulang di capture berikutnya
                         Log.d(TAG, "OCR kosong 3× — reset display game, probe ulang")
-                        rootDisplay = null
+                        screenCapturer.invalidateRootDisplay()
                     }
                     // Buta 2 siklus = kemungkinan besar ADA yang menutupi tombol (popup/panel) —
                     // dulu baru dicek setelah 5 siklus (~15 detik buta percuma, watchdog bisa
