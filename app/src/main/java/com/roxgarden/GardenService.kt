@@ -44,6 +44,9 @@ import java.util.Calendar
 import com.roxgarden.io.RootTouchInjector
 import com.roxgarden.io.ScreenCapturer
 import com.roxgarden.io.TouchDispatcher
+import com.roxgarden.ui.BotHud
+import com.roxgarden.ui.DebugOverlayManager
+import com.roxgarden.ui.FloatingControlManager
 
 class GardenService : AccessibilityService() {
 

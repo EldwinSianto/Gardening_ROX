@@ -1,4 +1,4 @@
-package com.roxgarden
+package com.roxgarden.ui
 
 import android.content.Context
 import android.graphics.Color
@@ -16,6 +16,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
+import com.roxgarden.MainActivity
 
 /**
  * Kontrol melayang bergaya Macrorify (bubble kecil draggable yang bisa dibuka jadi
