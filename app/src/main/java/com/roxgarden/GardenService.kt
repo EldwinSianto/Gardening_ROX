@@ -764,6 +764,7 @@ class GardenService : AccessibilityService() {
     @Volatile private var orchestratorJob: Job? = null
     @Volatile private var gardenAuxJob: Job? = null
     @Volatile private var botStartJob: Job? = null
+    @Volatile private var captchaJob: Job? = null
     @Volatile private var loopGeneration: Long = 0L
     private var idleWakeupRunnable: Runnable? = null
 
@@ -786,6 +787,8 @@ class GardenService : AccessibilityService() {
         gardenAuxJob = null
         botStartJob?.cancel()
         botStartJob = null
+        captchaJob?.cancel()
+        captchaJob = null
         if (cancelDaily) {
             dailyMissionJob?.cancel()
             dailyMissionJob = null
@@ -3103,6 +3106,10 @@ class GardenService : AccessibilityService() {
         if (!(hit && trusted) && !detectCaptchaPopup(shot) && !detectCaptchaWide(shot)) return false
         Log.w(TAG, "PENJAGA: captcha terdeteksi di jendela buta → tangani sekarang")
         hud("🔢 CAPTCHA terdeteksi (penjaga)")
+        if (!isRunning) {
+            if (!shot.isRecycled) shot.recycle()
+            return false
+        }
         loopGeneration++
         gardenAuxJob?.cancel()
         gardenAuxJob = null
@@ -3630,23 +3637,32 @@ class GardenService : AccessibilityService() {
     }
 
     private fun handleCaptcha(bitmap: Bitmap) {
+        if (!isRunning) {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            return
+        }
         if (!ocrReady || ocrProcessor == null) {
+            if (!bitmap.isRecycled) bitmap.recycle()
             Log.e(TAG, "OCR belum ready, tunggu 10s")
             resumeAfterDelay(10000)
             return
         }
 
-        scope.launch {
+        val capGen = loopGeneration
+        captchaJob?.cancel()
+        captchaJob = scope.launch {
             val bmpH = bitmap.height   // simpan dimensi — bitmap di-recycle sebelum callback bersarang
+            var retryBitmap: Bitmap = bitmap
             try {
                 saveCaptchaCrop(bitmap)
+                if (!isRunning || capGen != loopGeneration) return@launch
                 var question = parseMathQuestion(bitmap)
-                var retryBitmap = bitmap
                 var retryCount = 0
                 while (question == null && retryCount < 3) {
                     retryCount++
                     Log.d(TAG, "CAPTCHA: OCR gagal, retry $retryCount/3 dalam 1500ms...")
-                    Thread.sleep(1500)
+                    kotlinx.coroutines.delay(1500)
+                    if (!isRunning || capGen != loopGeneration) return@launch
                     val fresh = captureScreen()
                     if (fresh != null) {
                         if (retryBitmap !== bitmap) retryBitmap.recycle()
@@ -3665,6 +3681,7 @@ class GardenService : AccessibilityService() {
                     // Captcha asli tapi soal gagal dibaca: tetap PELAJARI template Confirm dari
                     // frame ini — kalau captcha ini keburu expired, minimal captcha berikutnya
                     // terdeteksi ~30ms sejak muncul, bukan menunggu jaring OCR berkala.
+                    if (!isRunning || capGen != loopGeneration) return@launch
                     if (stillThere && confirmTemplate() == null) findAndLearnConfirm(retryBitmap)
                     if (retryBitmap !== bitmap && !retryBitmap.isRecycled) retryBitmap.recycle()
                     if (!bitmap.isRecycled) bitmap.recycle()
@@ -3684,6 +3701,7 @@ class GardenService : AccessibilityService() {
                     return@launch
                 }
 
+                if (!isRunning || capGen != loopGeneration) return@launch
                 // Cari tombol Confirm + pelajari template-nya (self-learning) — findAndLearnConfirm.
                 val (confirmX, confirmY) = findAndLearnConfirm(bitmap)
 
@@ -3712,7 +3730,9 @@ class GardenService : AccessibilityService() {
 
                 val fConfirmX = confirmX; val fConfirmY = confirmY
 
+                if (!isRunning || capGen != loopGeneration) return@launch
                 handler.post {
+                    if (!isRunning || capGen != loopGeneration) return@post
                     try {
                         // Tap input field (~13% di atas Confirm)
                         val inputX = fConfirmX + (-6..6).random()
@@ -3721,16 +3741,26 @@ class GardenService : AccessibilityService() {
                         performTap(inputX, inputY, "Captcha:input")
 
                         handler.postDelayed({
+                            if (!isRunning || capGen != loopGeneration) return@postDelayed
                             // capture blocking → jalankan di background, jangan di main
-                            scope.launch {
+                            captchaJob = scope.launch {
                                 try {
+                                    if (!isRunning || capGen != loopGeneration) {
+                                        return@launch
+                                    }
                                     val numpadBitmap = captureScreen()
                                     if (numpadBitmap == null) {
                                         consecutiveFails++
                                         handler.post { resumeAfterDelayOrStop(DELAY_CAPTCHA_TIMEOUT) }
                                         return@launch
                                     }
+                                    if (!isRunning || capGen != loopGeneration) {
+                                        numpadBitmap.let { if (!it.isRecycled) it.recycle() }
+                                        return@launch
+                                    }
                                     detectAndTapNumpad(answer.toString(), numpadBitmap, fConfirmX, fConfirmY)
+                                } catch (ce: kotlinx.coroutines.CancellationException) {
+                                    throw ce
                                 } catch (t: Throwable) {
                                     Log.e(TAG, "Numpad handling crash: ${t.javaClass.simpleName}: ${t.message}")
                                     consecutiveFails++
@@ -3745,10 +3775,15 @@ class GardenService : AccessibilityService() {
                     }
                 }
 
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 Log.e(TAG, "CAPTCHA error: ${t.javaClass.simpleName}: ${t.message}")
                 consecutiveFails++
                 handler.post { resumeAfterDelayOrStop(DELAY_CAPTCHA_TIMEOUT) }
+            } finally {
+                if (retryBitmap !== bitmap && !retryBitmap.isRecycled) retryBitmap.recycle()
+                if (!bitmap.isRecycled) bitmap.recycle()
             }
         }
     }
@@ -3896,11 +3931,16 @@ class GardenService : AccessibilityService() {
     }
 
     private fun detectAndTapNumpad(answer: String, bitmap: Bitmap, confirmX: Float, confirmY: Float) {
-        scope.launch {
+        if (!isRunning) {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            return
+        }
+        captchaJob = scope.launch {
             try {
             val needed = answer.toSet() + '✓'
             val matched = findNumpadByTemplate(bitmap, needed)
             if (!bitmap.isRecycled) bitmap.recycle()   // hanya dipakai utk template match di atas
+            if (!isRunning) return@launch
             if (matched.isEmpty()) {
                 Log.w(TAG, "Numpad tidak terdeteksi di layar — batalkan tap agar tidak nyasar ke menu kanan")
                 consecutiveFails++
@@ -3917,6 +3957,7 @@ class GardenService : AccessibilityService() {
             val positions: Map<Char, Pair<Float, Float>> = numpadFallback
 
             handler.post {
+                if (!isRunning) return@post
                 var delay = 0L
                 for (digit in answer) {
                     val pos = positions[digit] ?: run {
@@ -3926,6 +3967,7 @@ class GardenService : AccessibilityService() {
                         return@post
                     }
                     handler.postDelayed({
+                        if (!isRunning) return@postDelayed
                         val jitter = (-5..5).random().toFloat()
                         performTap(pos.first + jitter, pos.second + jitter, "Captcha:digit")
                         Log.d(TAG, "Tap digit '$digit' at (${pos.first.toInt()}, ${pos.second.toInt()})")
@@ -3935,6 +3977,7 @@ class GardenService : AccessibilityService() {
                 delay += (400..800).random().toLong()
                 val checkPos = positions['✓'] ?: numpadFallback['✓']!!
                 handler.postDelayed({
+                    if (!isRunning) return@postDelayed
                     val j = (-5..5).random().toFloat()
                     performTap(checkPos.first + j, checkPos.second + j, "Captcha:check")
                     Log.d(TAG, "Tap numpad checkmark at (${checkPos.first.toInt()}, ${checkPos.second.toInt()})")
@@ -3942,10 +3985,14 @@ class GardenService : AccessibilityService() {
                 delay += (400..600).random().toLong()
                 tapConfirmUntilDone(confirmX, confirmY, 0, delay)
             }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 Log.e(TAG, "detectAndTapNumpad crash: ${t.javaClass.simpleName}: ${t.message}", t)
                 consecutiveFails++
                 handler.post { resumeAfterDelayOrStop(DELAY_CAPTCHA_TIMEOUT) }
+            } finally {
+                if (!bitmap.isRecycled) bitmap.recycle()
             }
         }
     }
@@ -3958,20 +4005,30 @@ class GardenService : AccessibilityService() {
             return
         }
         handler.postDelayed({
+            if (!isRunning) return@postDelayed
             performTap(confirmX + (-8..8).random(), confirmY + (-8..8).random(), "Captcha:confirm")
             Log.d(TAG, "CAPTCHA: Tap Confirm #${attempt + 1}")
 
             handler.postDelayed({
-                scope.launch {
+                if (!isRunning) return@postDelayed
+                captchaJob = scope.launch {
+                    if (!isRunning) return@launch
                     // capture blocking → background
                     val bitmap = captureScreen() ?: run {
-                        consecutiveFails++
-                        handler.post { resumeAfterDelayOrStop(2000) }
+                        if (isRunning) {
+                            consecutiveFails++
+                            handler.post { resumeAfterDelayOrStop(2000) }
+                        }
+                        return@launch
+                    }
+                    if (!isRunning) {
+                        if (!bitmap.isRecycled) bitmap.recycle()
                         return@launch
                     }
                     val stillCaptcha = detectCaptchaPopup(bitmap)
                     if (!bitmap.isRecycled) bitmap.recycle()
                     handler.post {
+                        if (!isRunning) return@post
                         if (!stillCaptcha) {
                             Log.d(TAG, "CAPTCHA: Sukses! Popup hilang setelah ${attempt + 1} tap")
                             consecutiveFails = 0

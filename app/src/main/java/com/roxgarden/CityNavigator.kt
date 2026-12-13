@@ -108,66 +108,184 @@ class CityNavigator(
         ): Triple<Long, Int, Int> {
             if (maxDx < rl || maxDy < rt) return Triple(Long.MAX_VALUE, -1, -1)
 
-            // Seed pass: grid kasar untuk mendapat batas atas yang bagus
+            // Parity sub-grid: hanya sampel (tx, ty) dengan step 2 yang dipakai.
+            val tw2 = (tw + 1) / 2
+            val th2 = (th + 1) / 2
+            val maxGx = (maxDx - rl) / 2
+            val maxGy = (maxDy - rt) / 2
+            val gw = maxGx + tw2
+            val gh = maxGy + th2
+
+            // Ekstraksi sub-grid layar dan template (kanal terpisah).
+            val gR = IntArray(gw * gh)
+            val gG = IntArray(gw * gh)
+            val gB = IntArray(gw * gh)
+            for (gy in 0 until gh) {
+                val sy = rt + gy * 2
+                for (gx in 0 until gw) {
+                    val gIdx = gy * gw + gx
+                    val sp = screenPx[sy * sw + (rl + gx * 2)]
+                    gR[gIdx] = sp shr 16 and 0xff
+                    gG[gIdx] = sp shr 8 and 0xff
+                    gB[gIdx] = sp and 0xff
+                }
+            }
+            val tR = IntArray(tw2 * th2)
+            val tG = IntArray(tw2 * th2)
+            val tB = IntArray(tw2 * th2)
+            for (ty in 0 until th2) {
+                for (tx in 0 until tw2) {
+                    val tIdx = ty * tw2 + tx
+                    val tp = tmplPx[(ty * 2) * tw + (tx * 2)]
+                    tR[tIdx] = tp shr 16 and 0xff
+                    tG[tIdx] = tp shr 8 and 0xff
+                    tB[tIdx] = tp and 0xff
+                }
+            }
+
+            // Integral image per kanal.
+            val iw = gw + 1
+            val ih = gh + 1
+            val intR = IntArray(iw * ih)
+            val intG = IntArray(iw * ih)
+            val intB = IntArray(iw * ih)
+            for (y in 0 until gh) {
+                for (x in 0 until gw) {
+                    intR[(y + 1) * iw + (x + 1)] = gR[y * gw + x] + intR[y * iw + (x + 1)] + intR[(y + 1) * iw + x] - intR[y * iw + x]
+                    intG[(y + 1) * iw + (x + 1)] = gG[y * gw + x] + intG[y * iw + (x + 1)] + intG[(y + 1) * iw + x] - intG[y * iw + x]
+                    intB[(y + 1) * iw + (x + 1)] = gB[y * gw + x] + intB[y * iw + (x + 1)] + intB[(y + 1) * iw + x] - intB[y * iw + x]
+                }
+            }
+            fun boxSum(intArr: IntArray, x0: Int, y0: Int, x1: Int, y1: Int): Long =
+                (intArr[y1 * iw + x1] - intArr[y0 * iw + x1] - intArr[y1 * iw + x0] + intArr[y0 * iw + x0]).toLong()
+
+            // Jumlah template keseluruhan dan (opsional) 4 kuadran disjoint.
+            val totN = (tw2 * th2).toLong()
+            var totTR = 0L
+            var totTG = 0L
+            var totTB = 0L
+            for (i in 0 until tw2 * th2) {
+                totTR += tR[i]
+                totTG += tG[i]
+                totTB += tB[i]
+            }
+            val split = tw2 >= 2 && th2 >= 2
+            val hx = tw2 / 2
+            val hy = th2 / 2
+            var q0R = 0L; var q0G = 0L; var q0B = 0L; var q0N = 0L
+            var q1R = 0L; var q1G = 0L; var q1B = 0L; var q1N = 0L
+            var q2R = 0L; var q2G = 0L; var q2B = 0L; var q2N = 0L
+            var q3R = 0L; var q3G = 0L; var q3B = 0L; var q3N = 0L
+            if (split) {
+                for (ty in 0 until th2) {
+                    for (tx in 0 until tw2) {
+                        val tIdx = ty * tw2 + tx
+                        val r = tR[tIdx].toLong()
+                        val g = tG[tIdx].toLong()
+                        val b = tB[tIdx].toLong()
+                        if (ty < hy) {
+                            if (tx < hx) { q0R += r; q0G += g; q0B += b; q0N++ }
+                            else { q1R += r; q1G += g; q1B += b; q1N++ }
+                        } else {
+                            if (tx < hx) { q2R += r; q2G += g; q2B += b; q2N++ }
+                            else { q3R += r; q3G += g; q3B += b; q3N++ }
+                        }
+                    }
+                }
+            }
+
+            // Lower bound via Cauchy-Schwarz: (sum diff)^2 / n per kanal, plus kuadran.
+            fun lowerBound(gx: Int, gy: Int, limit: Long): Long {
+                val dR = boxSum(intR, gx, gy, gx + tw2, gy + th2) - totTR
+                val dG = boxSum(intG, gx, gy, gx + tw2, gy + th2) - totTG
+                val dB = boxSum(intB, gx, gy, gx + tw2, gy + th2) - totTB
+                val lb0 = (dR * dR) / totN + (dG * dG) / totN + (dB * dB) / totN
+                if (lb0 >= limit) return lb0
+                if (split) {
+                    var lbQ = 0L
+                    val a0R = boxSum(intR, gx, gy, gx + hx, gy + hy) - q0R
+                    val a0G = boxSum(intG, gx, gy, gx + hx, gy + hy) - q0G
+                    val a0B = boxSum(intB, gx, gy, gx + hx, gy + hy) - q0B
+                    lbQ += (a0R * a0R) / q0N + (a0G * a0G) / q0N + (a0B * a0B) / q0N
+                    if (lbQ >= limit) return lbQ
+                    val a1R = boxSum(intR, gx + hx, gy, gx + tw2, gy + hy) - q1R
+                    val a1G = boxSum(intG, gx + hx, gy, gx + tw2, gy + hy) - q1G
+                    val a1B = boxSum(intB, gx + hx, gy, gx + tw2, gy + hy) - q1B
+                    lbQ += (a1R * a1R) / q1N + (a1G * a1G) / q1N + (a1B * a1B) / q1N
+                    if (lbQ >= limit) return lbQ
+                    val a2R = boxSum(intR, gx, gy + hy, gx + hx, gy + th2) - q2R
+                    val a2G = boxSum(intG, gx, gy + hy, gx + hx, gy + th2) - q2G
+                    val a2B = boxSum(intB, gx, gy + hy, gx + hx, gy + th2) - q2B
+                    lbQ += (a2R * a2R) / q2N + (a2G * a2G) / q2N + (a2B * a2B) / q2N
+                    if (lbQ >= limit) return lbQ
+                    val a3R = boxSum(intR, gx + hx, gy + hy, gx + tw2, gy + th2) - q3R
+                    val a3G = boxSum(intG, gx + hx, gy + hy, gx + tw2, gy + th2) - q3G
+                    val a3B = boxSum(intB, gx + hx, gy + hy, gx + tw2, gy + th2) - q3B
+                    lbQ += (a3R * a3R) / q3N + (a3G * a3G) / q3N + (a3B * a3B) / q3N
+                    return lbQ
+                }
+                return lb0
+            }
+
+            // SSD eksak pada satu posisi grid dengan pemotongan awal limit.
+            fun ssdAtGrid(gx: Int, gy: Int, limit: Long): Long {
+                var ssd = 0L
+                for (ty in 0 until th2) {
+                    val sRow = (gy + ty) * gw + gx
+                    val tRow = ty * tw2
+                    for (tx in 0 until tw2) {
+                        val dr = gR[sRow + tx] - tR[tRow + tx]
+                        val dg = gG[sRow + tx] - tG[tRow + tx]
+                        val db = gB[sRow + tx] - tB[tRow + tx]
+                        ssd += (dr * dr + dg * dg + db * db).toLong()
+                        if (ssd >= limit) return ssd
+                    }
+                }
+                return ssd
+            }
+
+            // Seed pass: grid kasar untuk mendapat batas atas yang bagus.
             var bound = Long.MAX_VALUE
-            var cx = rl
-            var cy = rt
-            for (dy in rt..maxDy step 8) {
-                for (dx in rl..maxDx step 8) {
-                    val v = ssdAt(screenPx, sw, dx, dy, tmplPx, tw, th, bound)
-                    if (v < bound) { bound = v; cx = dx; cy = dy }
+            var cgx = 0
+            var cgy = 0
+            for (gy in 0..maxGy step 4) {
+                for (gx in 0..maxGx step 4) {
+                    if (lowerBound(gx, gy, bound) < bound) {
+                        val v = ssdAtGrid(gx, gy, bound)
+                        if (v < bound) { bound = v; cgx = gx; cgy = gy }
+                    }
                 }
             }
 
-            // Refine: grid rapat di sekitar seed terbaik
-            val ryStart = if (cy - 6 > rt) cy - 6 else rt
-            val ryEnd = if (cy + 6 < maxDy) cy + 6 else maxDy
-            val rxStart = if (cx - 6 > rl) cx - 6 else rl
-            val rxEnd = if (cx + 6 < maxDx) cx + 6 else maxDx
-            for (dy in ryStart..ryEnd step 2) {
-                for (dx in rxStart..rxEnd step 2) {
-                    val v = ssdAt(screenPx, sw, dx, dy, tmplPx, tw, th, bound)
-                    if (v < bound) bound = v
+            // Refine pass: grid rapat di sekitar seed terbaik.
+            val gyStart = maxOf(0, cgy - 3)
+            val gyEnd = minOf(maxGy, cgy + 3)
+            val gxStart = maxOf(0, cgx - 3)
+            val gxEnd = minOf(maxGx, cgx + 3)
+            for (gy in gyStart..gyEnd) {
+                for (gx in gxStart..gxEnd) {
+                    if (lowerBound(gx, gy, bound) < bound) {
+                        val v = ssdAtGrid(gx, gy, bound)
+                        if (v < bound) bound = v
+                    }
                 }
             }
 
-            // Scan utama penuh; bound + 1 agar kandidat yang seri tetap bisa menang (urutan scan)
+            // Scan utama penuh row-major; bestSsd = bound + 1 agar kandidat seri
+            // tetap bisa menang sesuai urutan scan.
             var bestSsd = bound + 1
-            var bestDx = -1
-            var bestDy = -1
-            for (dy in rt..maxDy step 2) {
-                for (dx in rl..maxDx step 2) {
-                    val v = ssdAt(screenPx, sw, dx, dy, tmplPx, tw, th, bestSsd)
-                    if (v < bestSsd) { bestSsd = v; bestDx = dx; bestDy = dy }
+            var bestGx = -1
+            var bestGy = -1
+            for (gy in 0..maxGy) {
+                for (gx in 0..maxGx) {
+                    if (lowerBound(gx, gy, bestSsd) < bestSsd) {
+                        val v = ssdAtGrid(gx, gy, bestSsd)
+                        if (v < bestSsd) { bestSsd = v; bestGx = gx; bestGy = gy }
+                    }
                 }
             }
 
-            return Triple(bestSsd, bestDx, bestDy)
-        }
-
-        private fun ssdAt(
-            screenPx: IntArray, sw: Int, dx: Int, dy: Int,
-            tmplPx: IntArray, tw: Int, th: Int, limit: Long
-        ): Long {
-            var ssd = 0L
-            var ty = 0
-            while (ty < th) {
-                val so = (dy + ty) * sw + dx
-                val to = ty * tw
-                var tx = 0
-                while (tx < tw) {
-                    val sp = screenPx[so + tx]
-                    val tp = tmplPx[to + tx]
-                    val dr = (sp shr 16 and 0xff) - (tp shr 16 and 0xff)
-                    val dg = (sp shr 8 and 0xff) - (tp shr 8 and 0xff)
-                    val db = (sp and 0xff) - (tp and 0xff)
-                    ssd += (dr * dr + dg * dg + db * db).toLong()
-                    if (ssd >= limit) return ssd
-                    tx += 2
-                }
-                ty += 2
-            }
-            return ssd
+            return Triple(bestSsd, rl + bestGx * 2, rt + bestGy * 2)
         }
 
         /**
@@ -486,14 +604,17 @@ class CityNavigator(
         val maxDx = (rr - tw).coerceAtLeast(rl)
         val maxDy = (rb - th).coerceAtLeast(rt)
 
-        val screenPx = IntArray(sw * sh)
-        screen.getPixels(screenPx, 0, sw, 0, 0, sw, sh)
+        val roiW = maxDx + tw - rl
+        val roiH = maxDy + th - rt
+        val screenPx = IntArray(roiW * roiH)
+        screen.getPixels(screenPx, 0, roiW, rl, rt, roiW, roiH)
         val tmplPx = IntArray(tw * th)
         tmpl.getPixels(tmplPx, 0, tw, 0, 0, tw, th)
 
         val step = 2   // sama dengan langkah di searchBestSsd
-        val (bestSsd, bestDx, bestDy) = searchBestSsd(screenPx, sw, tmplPx, tw, th, rl, rt, maxDx, maxDy)
+        var (bestSsd, bestDx, bestDy) = searchBestSsd(screenPx, roiW, tmplPx, tw, th, 0, 0, maxDx - rl, maxDy - rt)
         if (bestDx < 0) return null
+        bestDx += rl; bestDy += rt
         val sampled = ((tw + step - 1) / step) * ((th + step - 1) / step)
         val avg = bestSsd.toDouble() / sampled
         Log.d(TAG, "SSD=${"%.0f".format(avg)} pos=($bestDx,$bestDy)")
@@ -520,12 +641,16 @@ class CityNavigator(
         val rr = (searchRect?.get(2) ?: sw).coerceIn(rl + 1, sw)
         val rb = (searchRect?.get(3) ?: sh).coerceIn(rt + 1, sh)
 
-        val screenPx = IntArray(sw * sh)
-        screen.getPixels(screenPx, 0, sw, 0, 0, sw, sh)
+        if (rr - rl < tw || rb - rt < th) return null
+        val roiW = rr - rl
+        val roiH = rb - rt
+        val screenPx = IntArray(roiW * roiH)
+        screen.getPixels(screenPx, 0, roiW, rl, rt, roiW, roiH)
         val tmplPx = IntArray(tw * th)
         tmpl.getPixels(tmplPx, 0, tw, 0, 0, tw, th)
 
-        val (score, bestDx, bestDy) = searchBestPlantZncc(screenPx, sw, sh, tmplPx, tw, th, rl, rt, rr, rb)
+        var (score, bestDx, bestDy) = searchBestPlantZncc(screenPx, roiW, roiH, tmplPx, tw, th, 0, 0, roiW, roiH)
+        if (bestDx >= 0) { bestDx += rl; bestDy += rt }
         Log.d(TAG, "plant ZNCC=${"%.3f".format(score)} pos=($bestDx,$bestDy)")
         return if (bestDx >= 0 && score >= PLANT_ZNCC_THRESHOLD) {
             Log.d(TAG, "plant match OK ZNCC=${"%.3f".format(score)} → center=(${bestDx + tw / 2},${bestDy + th / 2})")
