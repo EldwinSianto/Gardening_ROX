@@ -515,208 +515,34 @@ class DailyMissionRunner(
         return true
     }
 
-    /** Isi tracker sekali baca: entry [Daily] yang terlihat + sidik teks seluruh pita. */
-    private data class TrackerEntry(val x: Float, val y: Float, val text: String)
-
-    /** Entry tracker yang sudah dipastikan BUKAN misi papan (lihat SKIP_QUEST_KEYWORDS). */
-    private fun isSkippedQuest(e: TrackerEntry): Boolean {
-        val n = norm(e.text)
-        return SKIP_QUEST_KEYWORDS.any { it in n }
-    }
-
-    private data class TrackerRead(
-        val dailyEntries: List<TrackerEntry>,
-        val fingerprint: String,
-        // Hanya ANGKA dari pita tracker ("Kill Roween 0/20" -> "020"). Inilah sidik yang
-        // dipakai sebagai bukti kemajuan, BUKAN fingerprint di atas.
-        //
-        // Alasannya terukur di device: OCR membaca teks DIAM yang sama dengan sedikit
-        // berbeda tiap frame ("Talk to Mor" / "Talk to Mort" / "Talk to Morts."), sehingga
-        // fingerprint huruf berubah walau tidak ada apa pun yang terjadi di layar. Bukti
-        // palsu itu menahan misi 25 menit penuh pada run 18:03. Angka jauh lebih tenang,
-        // dan justru angka-lah yang benar-benar bergerak saat misi maju (hitungan kill,
-        // "Distance to target").
-        val digits: String,
-        // Seluruh teks yang terbaca di pita tracker, apa adanya. WAJIB ikut di-log: tanpa
-        // ini "0 entry [Daily] terlihat" tidak bisa dibedakan antara daftar yang memang
-        // tidak berisi Daily, tracker yang tertutup panel lain, dan OCR yang gagal baca.
-        // Setiap terobosan diagnosis di fitur ini datang dari melihat bacaan MENTAH-nya.
-        val rawTexts: List<String>
-    )
-
-    /**
-     * Baca pita quest tracker SEKALI. Selain titik entry [Daily], kembalikan juga sidik teks
-     * seluruh pita — dipakai untuk mendeteksi daftar sudah mentok tanpa capture tambahan.
-     */
-    private suspend fun readTracker(): TrackerRead {
-        val empty = TrackerRead(emptyList(), "", "", emptyList())
-        val ocr = ocrProvider() ?: return empty
-        val screen = captureStable() ?: return empty
-        val w = screen.width.toFloat(); val h = screen.height.toFloat()
-        val res = try {
-            ocr.processImage(screen, includeAllConfidenceScores = true)
-        } catch (t: Throwable) {
-            Log.e(TAG, "OCR tracker error: ${t.message}"); screen.recycle()
-            return empty
-        }
-        screen.recycle()
-
-        markRegion(floatArrayOf(TRACKER_X_MIN, TRACKER_Y_MIN, TRACKER_X_MAX, TRACKER_Y_MAX))
-        val out = mutableListOf<TrackerEntry>()
-        val raw = mutableListOf<String>()
-        val fp = StringBuilder()
-        for (i in res.texts.indices) {
-            val r = res.boxes[i].boundingRect()
-            val cx = (r.left + r.right) / 2f
-            val cy = (r.top + r.bottom) / 2f
-            if (cx < w * TRACKER_X_MIN || cx > w * TRACKER_X_MAX) continue
-            if (cy < h * TRACKER_Y_MIN || cy > h * TRACKER_Y_MAX) continue
-            val txt = res.texts[i].trim()
-            raw.add(txt)
-            fp.append(norm(txt))
-            if (norm(txt).contains("daily")) out.add(TrackerEntry(cx, cy, txt))
-        }
-        return TrackerRead(
-            out.sortedBy { it.y }, fp.toString(),
-            fp.toString().filter { it.isDigit() }, raw
+    // Blok QuestTrackerScanner (TrackerEntry, TrackerRead, isSkippedQuest, readTracker,
+    // scrollTrackerToTop, lastScanDailySeen, entryKeyText, selectMissionBoardQuest) pindah
+    // VERBATIM ke QuestTrackerScanner (Extract Class). Delegate 1-baris di bawah menjaga
+    // SEMUA pemanggil di file ini tetap tanpa perubahan — koordinat pita tracker, deteksi
+    // [Daily], filter skip quest, swipe/scroll, delay, dan log TAG identik 100%.
+    private val trackerScanner: QuestTrackerScanner by lazy {
+        QuestTrackerScanner(
+            captureStable = { maxWaitMs -> captureStable(maxWaitMs) },
+            ocrProvider = ocrProvider,
+            tap = tap,
+            swipeFrac = { x1, y1, x2, y2, dur -> swipeFrac(x1, y1, x2, y2, dur) },
+            markRegion = markRegion,
+            norm = { s -> norm(s) },
+            awaitFlyWing = { awaitFlyWing() },
+            tapFlyWingNow = { tapFlyWingNow() },
+            flyWingTapped = { v -> flyWing.flyWingTapped = v }
         )
     }
 
-    /**
-     * Pilih quest Mission Board di tracker.
-     *
-     * MASALAHNYA (temuan user): tidak semua "[Daily]" berasal dari Mission Board — quest harian
-     * lain (mis. "Xavier Mysterious Item") juga berlabel [Daily] tapi bukan bagian dari 10 misi
-     * papan. Strukturnya identik di tracker, jadi tidak ada pembeda visual maupun tekstual, dan
-     * nama misinya berganti tiap hari sehingga daftar nama pun tidak bisa di-hardcode.
-     *
-     * PEMBEDANYA PERILAKU (dikonfirmasi user): item wing HANYA muncul untuk misi Mission Board.
-     * Jadi: tap satu entry, lihat wing muncul atau tidak, kalau tidak lanjut ke entry berikutnya.
-     * Ini kebal terhadap urutan entry maupun nama misi yang berubah tiap hari.
-     *
-     * Sengaja TIDAK mengandalkan "misi Mission Board selalu berkelompok": di layar user, quest
-     * harian lain justru muncul DI ATAS misi papan, jadi asumsi urutan berisiko. Pengelompokan
-     * hanya membuat pencarian ini cepat dalam praktik, bukan syarat kebenarannya.
-     */
-    /**
-     * Gulung tracker ke ATAS sampai mentok. Posisi scroll tracker BERTAHAN dari interaksi
-     * sebelumnya (user maupun run sebelumnya), jadi tanpa ini pencarian mulai dari titik
-     * yang tidak diketahui dan bisa melewatkan [Daily] yang ada di atas posisi awal.
-     * Pola yang sama dipakai scrollEncyclopediaToTop() di CityNavigator.
-     */
-    private suspend fun scrollTrackerToTop() {
-        // 10x, bukan 6: melewati batas atas sama sekali tidak berbahaya (daftar berhenti
-        // sendiri di puncak), sedangkan BELUM sampai puncak berarti entry teratas tidak
-        // pernah disisir. Ongkos salahnya timpang, jadi dilebihkan.
-        repeat(10) {
-            swipeFrac(TRACKER_SWIPE_X, TRACKER_SWIPE_Y_TOP, TRACKER_SWIPE_X, TRACKER_SWIPE_Y_BOT, 600L)
-            delay(350)
-        }
-        delay(D_SCROLL)
-    }
+    private suspend fun readTracker(): QuestTrackerScanner.TrackerRead = trackerScanner.readTracker()
 
-    // Berapa entry [Daily] yang TERLIHAT di sepanjang penyisiran terakhir — beda dari
-    // "berapa yang memunculkan Fly Wing". Dipakai memisahkan dua keadaan yang sebelumnya
-    // tercampur: "ada misi jalan tapi tak butuh terbang" vs "tidak ada misi sama sekali".
-    @Volatile private var lastScanDailySeen = 0
+    private fun isSkippedQuest(e: QuestTrackerScanner.TrackerEntry): Boolean =
+        trackerScanner.isSkippedQuest(e)
 
-    /**
-     * Kunci identitas entry tracker.
-     *
-     * Pakai TEKS, bukan posisi, karena posisi tidak stabil: begitu sebuah quest dipilih,
-     * entry-nya bertambah tinggi (muncul baris "Distance to target"/"Target location") dan
-     * seluruh daftar di bawahnya bergeser. Kunci berbasis posisi akan menganggap entry yang
-     * bergeser sebagai entry baru, lalu mencobanya lagi.
-     *
-     * Kalau OCR memecah entri sampai teksnya tinggal "[Daily]" saja, teks itu tidak cukup
-     * membedakan satu entry dari yang lain — di situ barulah posisi dipakai, dan kunci
-     * posisi sengaja dibuang tiap kali daftar digulung.
-     */
-    private fun entryKeyText(e: TrackerEntry): String? {
-        val n = norm(e.text)
-        return if (n.length > 5) n else null
-    }
+    private suspend fun selectMissionBoardQuest(): Boolean =
+        trackerScanner.selectMissionBoardQuest()
 
-    private suspend fun selectMissionBoardQuest(): Boolean {
-        lastScanDailySeen = 0
-        flyWing.flyWingTapped = false
-        scrollTrackerToTop()
-        // Dua daftar "sudah dicoba" dengan umur berbeda, sesuai keandalan kuncinya:
-        // teks bertahan sepanjang penyisiran, posisi hanya sampai gulungan berikutnya.
-        val triedText = mutableSetOf<String>()
-        val triedPos = mutableSetOf<Int>()
-        var prevFp = ""
-        var scroll = 0
-        var taps = 0
-        while (scroll < TRACKER_SCROLL_HARD_CAP && taps < MAX_ENTRY_TAPS) {
-            val t = readTracker()
-            lastScanDailySeen += t.dailyEntries.size
-            Log.d(TAG, "tracker: ${t.dailyEntries.size} entry [Daily] terlihat (scroll $scroll) " +
-                "| baca: ${t.rawTexts.joinToString(" | ")}")
-
-            // SATU tap per pembacaan, lalu BACA ULANG.
-            //
-            // Versi sebelumnya men-tap semua entry dari SATU pembacaan berturut-turut. Itu
-            // sumber ketidaksinkronan yang dilaporkan user: men-tap entry pertama MENGUBAH
-            // tata letak daftar (entry terpilih jadi lebih tinggi karena menampilkan jarak
-            // ke sasaran), sehingga koordinat entry kedua — yang diambil dari pembacaan
-            // SEBELUM tap itu — sudah menunjuk baris yang salah. Tap berikutnya mendarat di
-            // quest lain, atau di celah antar-entry.
-            //
-            // Ongkosnya satu OCR tambahan per kandidat. Itu dibayar demi menghapus seluruh
-            // kelas kesalahan "menekan baris yang salah", yang gagalnya diam-diam: bot tetap
-            // terlihat bekerja sambil memilih quest yang keliru.
-            var target: TrackerEntry? = null
-            for (e in t.dailyEntries) {
-                val tk = entryKeyText(e)
-                val fresh = if (tk != null) triedText.add(tk) else triedPos.add((e.y / 10f).toInt())
-                if (!fresh) continue
-                if (isSkippedQuest(e)) {
-                    Log.d(TAG, "entry [Daily] '${e.text}' ada di daftar lewati -> tidak di-tap")
-                    continue
-                }
-                target = e; break
-            }
-
-            if (target != null) {
-                taps++
-                Log.d(TAG, "coba entry [Daily] '${target.text}' di (${target.x.toInt()},${target.y.toInt()})")
-                tap(target.x, target.y)
-                if (awaitFlyWing()) {
-                    Log.d(TAG, "Fly Wing muncul -> entry ini misi Mission Board")
-                    // TEKAN SEKETIKA, di detik yang sama popup terlihat. Popup ini terukur
-                    // bisa menutup diri dalam ~150ms (SSD=258 lalu 47680 pada frame 147ms
-                    // berikutnya): men-tap entry quest memicu auto-path, dan begitu pathing
-                    // jalan game menarik kembali tawaran transportnya. Memoll ulang dulu
-                    // sebelum menekan justru yang menciptakan kegagalannya.
-                    flyWing.flyWingTapped = tapFlyWingNow()
-                    return true
-                }
-                Log.d(TAG, "Fly Wing tidak muncul -> bukan misi papan, baca ulang tracker")
-                continue   // JANGAN scroll: masih mungkin ada kandidat lain di layar ini
-            }
-
-            // Tidak ada kandidat baru di posisi ini -> barulah menggulung.
-            if (t.fingerprint.isNotEmpty() && t.fingerprint == prevFp) {
-                Log.d(TAG, "isi tracker tidak berubah setelah scroll -> sudah mentok di bawah")
-                break
-            }
-            prevFp = t.fingerprint
-            triedPos.clear()   // kunci posisi tidak berlaku lagi sesudah daftar bergeser
-
-            scroll++
-            Log.d(TAG, "belum ketemu misi Mission Board, scroll tracker $scroll")
-            swipeFrac(TRACKER_SWIPE_X, TRACKER_STEP_Y_FROM,
-                      TRACKER_SWIPE_X, TRACKER_STEP_Y_TO, TRACKER_STEP_MS)
-            delay(D_SCROLL)
-        }
-        if (taps >= MAX_ENTRY_TAPS)
-            Log.w(TAG, "berhenti di pengaman $MAX_ENTRY_TAPS tap entry")
-        if (scroll >= TRACKER_SCROLL_HARD_CAP)
-            Log.w(TAG, "berhenti di pengaman $TRACKER_SCROLL_HARD_CAP scroll")
-        Log.w(TAG, "tidak ada entry [Daily] yang memunculkan wing")
-        return false
-    }
+    private val lastScanDailySeen: Int get() = trackerScanner.lastScanDailySeen
 
     /**
      * Tunggu dialog Submit muncul SENDIRI (auto-battle / auto-interact selesai).
