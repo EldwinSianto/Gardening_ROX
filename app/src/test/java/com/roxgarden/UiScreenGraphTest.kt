@@ -264,4 +264,21 @@ class UiScreenGraphTest {
             assertFalse(UiScreenGraph.isStuckPanel(text))
         }
     }
+
+    // Posisi dan teks dari screenshot live MuMu 2026-12-13.
+    @Test
+    fun completedMissionBoardIsRecognizedDespiteChatBand() {
+        val done = "all of today's quests have been completed."
+        assertTrue(UiScreenGraph.shouldIncludeOcrBox(0.209f, 0.924f, done))
+        assertTrue(UiScreenGraph.shouldIncludeOcrBox(0.209f, 0.924f, "all of today'squestshavebeencompleted."))
+        // Kalimat yang sama di kotak chat (x mulai 0.355) ditulis pemain lain, harus tetap dibuang.
+        assertFalse(UiScreenGraph.shouldIncludeOcrBox(0.50f, 0.924f, done))
+        // Teks lain di pojok yang sama tidak ikut terbawa.
+        assertFalse(UiScreenGraph.shouldIncludeOcrBox(0.209f, 0.968f, "lv.100 base"))
+
+        val board = "unty quest 5 mission.. 16:38:13 urgent $done"
+        assertEquals(ScreenId.MISSION_BOARD, UiScreenGraph.identify(board).screen)
+        assertTrue(UiScreenGraph.isStuckPanel(board))
+        assertEquals(ScreenId.HUD_MAIN, UiScreenGraph.shortestExitPath(ScreenId.MISSION_BOARD).last().to)
+    }
 }

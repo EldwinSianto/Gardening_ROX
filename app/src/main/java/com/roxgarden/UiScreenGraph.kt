@@ -125,6 +125,16 @@ object UiScreenGraph {
         "resurrect"
     )
 
+    // Papan misi yang SEMUA tugasnya selesai hanya dikenali dari "All of today's quests have been
+    // completed." di pojok kiri bawah (terukur x=0.209 y=0.924), yaitu di dalam pita chat; judul
+    // "Bounty Quest" sebagian tertutup bubble melayang. Tanpa pengecualian ini papannya terbaca
+    // HUD_MAIN karena kata "quest", lalu tertinggal terbuka. Batas x aman: kotak chat mulai 0.355.
+    private const val BOARD_DONE_MAX_X = 0.33f
+    private const val BOARD_DONE_MIN_Y = 0.85f
+
+    private fun isBoardDoneText(lower: String): Boolean =
+        "questshavebeencompleted" in lower.filter { it.isLetter() }
+
     fun isDeathOverlayText(lower: String): Boolean =
         DEATH_OVERLAY_MARKERS.any { it in lower }
 
@@ -132,11 +142,13 @@ object UiScreenGraph {
      * True jika kotak teks OCR di (cxFrac, cyFrac) boleh ikut identifikasi layar:
      * semua teks di atas pita chat (`cy <= 0.78`), ATAU khusus penanda overlay kematian
      * di pojok kanan bawah (`x >= 0.68, y >= 0.74`) agar tombol "Resurrect" tetap terbaca
-     * tanpa membocorkan teks chat tengah ataupun ikon HUD bawah ("Settings", dll.).
+     * tanpa membocorkan teks chat tengah ataupun ikon HUD bawah ("Settings", dll.), ATAU
+     * kalimat "misi hari ini selesai" milik papan misi di pojok kiri bawah.
      */
     fun shouldIncludeOcrBox(cxFrac: Float, cyFrac: Float, textLower: String): Boolean =
         cyFrac <= CHAT_TOP_FRAC ||
-            (cxFrac >= RESURRECT_MIN_X && cyFrac >= RESURRECT_MIN_Y && isDeathOverlayText(textLower))
+            (cxFrac >= RESURRECT_MIN_X && cyFrac >= RESURRECT_MIN_Y && isDeathOverlayText(textLower)) ||
+            (cxFrac <= BOARD_DONE_MAX_X && cyFrac >= BOARD_DONE_MIN_Y && isBoardDoneText(textLower))
 
     private val TOP_TOOLBAR_LABELS = listOf(
         "pack collection",
@@ -273,7 +285,9 @@ object UiScreenGraph {
                 "mission progress",
                 "quests refresh",
                 "complete immediately",
-                "bounty quest"
+                "bounty quest",
+                "quests have been completed",
+                "questshavebeencompleted"   // OCR kadang menghilangkan spasi
             ),
             isRecoverablePanel = true,
             closeEdges = listOf(

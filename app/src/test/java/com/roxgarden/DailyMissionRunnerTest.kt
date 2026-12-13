@@ -154,4 +154,12 @@ class DailyMissionRunnerTest {
     fun transportWaitCoversLongestMeasuredLoading() {
         assertEquals(TransportWait.READY, replayTransport(List(29) { false } + List(3) { true }).first)
     }
+
+    @Test
+    fun completedBoardTextIsRecognized() {
+        assertTrue(DailyMissionRunner.isBoardAllDone("untyquest5mission163813urgentalloftodaysquestshavebeencompletedquestsrefreshat0500daily"))
+        // Papan yang misinya masih ada juga memuat "Quests refresh"; jangan disimpulkan selesai.
+        assertFalse(DailyMissionRunner.isBoardAllDone("bountyquesttodaysmissionprogress010acceptallquestsrefreshat0500daily"))
+        assertFalse(DailyMissionRunner.isBoardAllDone("questpartybackpackguildmount"))
+    }
 }

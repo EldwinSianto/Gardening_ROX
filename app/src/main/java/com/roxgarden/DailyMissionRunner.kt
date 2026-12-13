@@ -189,6 +189,14 @@ class DailyMissionRunner(
         private const val TRANSPORT_HUD_STREAK = 2
         private const val TRANSPORT_POLL_MS = 1000L
 
+        /**
+         * Papan terbuka dan semua misi hari ini sudah selesai? [joinedNorm] = teks layar lewat norm().
+         * "Quests refresh" sengaja tidak dipakai: bisa tampil juga di papan yang masih punya misi,
+         * dan menyimpulkan "terbuka" terlalu dini membuat Accept All terlewat.
+         */
+        internal fun isBoardAllDone(joinedNorm: String): Boolean =
+            "questshavebeencompleted" in joinedNorm
+
         internal enum class TransportWait { WAIT, READY, GIVE_UP }
 
         /**
@@ -2026,7 +2034,8 @@ class DailyMissionRunner(
         if (res == null) return false
         val joined = norm(res.texts.joinToString(" "))
         if (joined.contains("acceptall") || joined.contains("completeimmediately") ||
-            joined.contains("bountyquest") || joined.contains("todaysmissionprogress")) {
+            joined.contains("bountyquest") || joined.contains("todaysmissionprogress") ||
+            isBoardAllDone(joined)) {
             return true
         }
         for (i in res.texts.indices) {
@@ -2087,6 +2096,10 @@ class DailyMissionRunner(
                         boardOpen = true
                     }
                     if (joined.contains("bountyquest") || joined.contains("todaysmissionprogress")) {
+                        boardOpen = true
+                    }
+                    if (isBoardAllDone(joined)) {
+                        Log.d(TAG, "papan misi: semua misi hari ini sudah selesai")
                         boardOpen = true
                     }
                     for (i in res.texts.indices) {
