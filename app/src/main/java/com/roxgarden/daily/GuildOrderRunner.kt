@@ -314,6 +314,30 @@ class GuildOrderRunner(
 
         val ocr = ocrProvider() ?: return -1
         val screen = captureRetry() ?: return -1
+        val (cardX, cardY) = findGuildOrderCard(ocr, screen)
+
+        Log.d(TAG, "Tap kartu Guild Orders di Carnival (${cardX.toInt()},${cardY.toInt()})")
+        tap(cardX, cardY)
+        delay(D_OPEN)
+
+        // Baca sisa attempt & tombol Go Now pada popup detail Guild Orders.
+        val popShot = captureRetry() ?: return -1
+        val popup = readGuildOrderPopup(ocr, popShot)
+
+        if (popup.remainingAttempts == 0) {
+            Log.d(TAG, "Guild Orders sudah selesai (0 sisa)")
+            return 0
+        }
+
+        Log.d(TAG, "Tap Go Now (${popup.goX.toInt()},${popup.goY.toInt()})")
+        tap(popup.goX, popup.goY)
+        if (waitForGuildOrderPanel()) return popup.remainingAttempts
+        Log.w(TAG, "Panel Guild Order gagal terbuka setelah tap Go Now")
+        return -1
+    }
+
+    /** Cari posisi kartu "Guild Orders" di layar Carnival; fallback ke koordinat default. */
+    private fun findGuildOrderCard(ocr: OcrProcessor, screen: Bitmap): Pair<Float, Float> {
         val w = screen.width.toFloat(); val h = screen.height.toFloat()
         var cardX = w * GO_CARD_FALLBACK_X
         var cardY = h * GO_CARD_FALLBACK_Y
@@ -335,13 +359,17 @@ class GuildOrderRunner(
         } finally {
             if (!screen.isRecycled) screen.recycle()
         }
+        return cardX to cardY
+    }
 
-        Log.d(TAG, "Tap kartu Guild Orders di Carnival (${cardX.toInt()},${cardY.toInt()})")
-        tap(cardX, cardY)
-        delay(D_OPEN)
+    private data class GuildOrderPopupInfo(
+        val goX: Float,
+        val goY: Float,
+        val remainingAttempts: Int?
+    )
 
-        // Baca sisa attempt & tombol Go Now pada popup detail Guild Orders.
-        val popShot = captureRetry() ?: return -1
+    /** Baca popup detail Guild Orders: sisa attempt dan posisi tombol Go Now. */
+    private fun readGuildOrderPopup(ocr: OcrProcessor, popShot: Bitmap): GuildOrderPopupInfo {
         val pw = popShot.width.toFloat(); val ph = popShot.height.toFloat()
         var goX = pw * GO_POPUP_GONOW_X
         var goY = ph * GO_POPUP_GONOW_Y
@@ -370,20 +398,16 @@ class GuildOrderRunner(
         } finally {
             if (!popShot.isRecycled) popShot.recycle()
         }
+        return GuildOrderPopupInfo(goX, goY, remainingAttempts)
+    }
 
-        if (remainingAttempts == 0) {
-            Log.d(TAG, "Guild Orders sudah selesai (0 sisa)")
-            return 0
-        }
-
-        Log.d(TAG, "Tap Go Now (${goX.toInt()},${goY.toInt()})")
-        tap(goX, goY)
+    /** Tunggu panel Guild Order terbuka setelah tap Go Now. */
+    private suspend fun waitForGuildOrderPanel(): Boolean {
         repeat(3) {
             delay(if (it == 0) 2200L else 1200L)
-            if (identifyCurrentScreen() == ScreenId.GUILD_ORDER) return remainingAttempts
+            if (identifyCurrentScreen() == ScreenId.GUILD_ORDER) return true
         }
-        Log.w(TAG, "Panel Guild Order gagal terbuka setelah tap Go Now")
-        return -1
+        return false
     }
 
     private fun scanOrderCards(screen: Bitmap): List<OrderCard> {
@@ -520,6 +544,25 @@ class GuildOrderRunner(
 
     private fun readPurchaseDialog(screen: Bitmap): PurchaseDialogInfo {
         val ocr = ocrProvider() ?: return PurchaseDialogInfo(null, null, null, false, 0f)
+        val ocrFields = readPurchaseDialogFields(ocr, screen)
+        val (isGold, goldRatio) = measureGoldCoinRatio(screen)
+        return PurchaseDialogInfo(
+            ocrFields.purchaseBtn,
+            ocrFields.cancelBtn,
+            ocrFields.price,
+            isGold,
+            goldRatio
+        )
+    }
+
+    private data class PurchaseDialogOcrFields(
+        val purchaseBtn: Pair<Float, Float>?,
+        val cancelBtn: Pair<Float, Float>?,
+        val price: Int?
+    )
+
+    /** Baca posisi tombol Purchase/Cancel dan harga pada dialog konfirmasi. */
+    private fun readPurchaseDialogFields(ocr: OcrProcessor, screen: Bitmap): PurchaseDialogOcrFields {
         val w = screen.width.toFloat(); val h = screen.height.toFloat()
         var purchaseBtn: Pair<Float, Float>? = null
         var cancelBtn: Pair<Float, Float>? = null
@@ -548,8 +591,11 @@ class GuildOrderRunner(
             }
         } catch (_: Throwable) {
         }
+        return PurchaseDialogOcrFields(purchaseBtn, cancelBtn, price)
+    }
 
-        // Hitung rasio piksel emas pada area ikon koin (kebal latar abu-abu lavender).
+    /** Hitung rasio piksel emas pada area ikon koin (kebal latar abu-abu lavender). */
+    private fun measureGoldCoinRatio(screen: Bitmap): Pair<Boolean, Float> {
         val x0 = (screen.width * PURCHASE_COIN_RECT[0]).toInt().coerceIn(0, screen.width - 1)
         val y0 = (screen.height * PURCHASE_COIN_RECT[1]).toInt().coerceIn(0, screen.height - 1)
         val x1 = (screen.width * PURCHASE_COIN_RECT[2]).toInt().coerceIn(x0, screen.width - 1)
@@ -566,8 +612,7 @@ class GuildOrderRunner(
             }
         }
         val goldRatio = if (totalCount > 0) goldCount.toFloat() / totalCount else 0f
-        val isGold = goldRatio >= GOLD_ZENY_PIXEL_RATIO
-        return PurchaseDialogInfo(purchaseBtn, cancelBtn, price, isGold, goldRatio)
+        return (goldRatio >= GOLD_ZENY_PIXEL_RATIO) to goldRatio
     }
 
     private data class PurchaseDialogInfo(

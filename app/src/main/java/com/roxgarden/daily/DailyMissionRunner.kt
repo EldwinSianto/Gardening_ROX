@@ -923,29 +923,49 @@ class DailyMissionRunner(
     // Misi macet itu akan membakar pagar keras 25 menit sambil terlihat sibuk.
     private var handOverRepeats = 0
     private val HANDOVER_MAX_REPEAT = 4
+    private val MAX_RESURRECT_PER_MISSION = 2
+
+    // State loop waitForSubmit. lastTrackerFp / lastAction / earlyCheckDone / stuckPanelStreak
+    // dimutasi antar-iterasi; helper mengembalikan nilai baru untuk yang lain.
+    private class SubmitWaitState(
+        val start: Long,
+        var lastAction: Long,
+        var nudges: Int,
+        var lastTrackerFp: String,
+        var earlyCheckDone: Boolean,
+        var lastAutoFightOn: Boolean,
+        var resurrectCount: Int,
+        var stuckPanelStreak: Int
+    )
+
+    // Hasil satu iterasi poll: tidak ada hit OCR (lanjut ke nudge), aksi ditangani (continue), hentikan misi (false), atau Submit muncul (true).
+    private enum class SubmitIteration { NONE, CONTINUE, STOP_MISSION, SUBMIT }
 
     private suspend fun waitForSubmit(missionNo: Int): Boolean {
         interactRepeats = 0
         handOverRepeats = 0
         val start = System.currentTimeMillis()
-        var lastAction = start
-        var nudges = 0
         // Sidik teks tracker awal untuk baseline, agar transisi "" -> "angka" tidak salah
         // dianggap kemajuan saat pengecekan mandek pertama kali berjalan.
         val initTracker = readTracker()
-        var lastTrackerFp = initTracker.digits
+        val lastTrackerFp = initTracker.digits
         if (lastTrackerFp.isNotEmpty()) {
             Log.d(TAG, "baseline tracker awal misi $missionNo: '$lastTrackerFp'")
         }
-        var earlyCheckDone = false
-        var lastAutoFightOn: Boolean
-        var resurrectCount = 0
-        var stuckPanelStreak = 0
-        val maxResurrectPerMission = 2
+        val st = SubmitWaitState(
+            start = start,
+            lastAction = start,
+            nudges = 0,
+            lastTrackerFp = lastTrackerFp,
+            earlyCheckDone = false,
+            lastAutoFightOn = false,
+            resurrectCount = 0,
+            stuckPanelStreak = 0
+        )
         // lastAction diperbarui setiap ada BUKTI kemajuan (sidik tracker berubah, Fly Wing
         // ditekan, tombol interaksi ditekan, cutscene dilewati) — jadi hitungannya adalah
         // "sudah berapa lama TIDAK ada kemajuan", bukan "sudah berapa lama misi berjalan".
-        while (System.currentTimeMillis() - lastAction < SUBMIT_TIMEOUT_MS &&
+        while (System.currentTimeMillis() - st.lastAction < SUBMIT_TIMEOUT_MS &&
                System.currentTimeMillis() - start < SUBMIT_HARD_CAP_MS) {
             delay(SUBMIT_POLL_MS)
 
@@ -977,220 +997,247 @@ class DailyMissionRunner(
                     continue
                 }
                 // Catat status tombol auto-fight setelah dipastikan shot masih milik kita.
-                lastAutoFightOn = autoFightCyanRatio(shot) >= DailyMissionVision.AUTO_FIGHT_CYAN_RATIO
+                st.lastAutoFightOn = autoFightCyanRatio(shot) >= DailyMissionVision.AUTO_FIGHT_CYAN_RATIO
 
                 // 2. FLY WING DI TENGAH MISI (dicek langsung di frame yang sama, 0ms capture).
-                val flyTmpl = getTemplate("map_icons/fly_wing.png")
-                val flyPos = if (flyTmpl == null) null else withContext(Dispatchers.Default) {
-                    findTemplate(shot, flyTmpl, FLY_WING_RECT, FLY_WING_THRESHOLD)
-                }
-                if (flyPos != null) {
-                    Log.d(TAG, "Fly Wing di tengah misi -> tap Use (${flyUseX.toInt()},${flyUseY.toInt()})")
-                    hud("🪽 terbang ke titik berikutnya")
-                    tap(flyUseX, flyUseY)
-                    lastAction = System.currentTimeMillis()
-                    earlyCheckDone = false
-                    // Tunggu >1.1s (di atas batas rate-limit takeScreenshot) lalu pastikan popup tutup;
-                    // kalau masih ada, kalibrasi ulang koordinat Use via OCR.
-                    delay(1100)
-                    if (flyWingIconNow() != null) {
-                        val hit = findWingDialog()
-                        if (hit != null && hit.kind == WingKind.FLY) {
-                            flyUseX = hit.x; flyUseY = hit.y
-                            tap(hit.x, hit.y)
-                        }
-                    }
-                    delay(D_TRANSPORT)
-                    continue
-                }
+                if (tryTapMidMissionFlyWing(shot, st)) continue
 
                 // 3. TOMBOL INTERAKSI (template ikon tangan, dicek langsung di frame yang sama).
-                val handTmpl = getTemplate("map_icons/interact_hand.png")
-                val btn = if (handTmpl == null) null else withContext(Dispatchers.Default) {
-                    findTemplate(shot, handTmpl, INTERACT_HAND_RECT, INTERACT_HAND_THRESHOLD)
-                }
-                if (btn != null) {
-                    interactRepeats++
-                    if (interactRepeats > INTERACT_MAX_REPEAT) {
-                        if (interactRepeats == INTERACT_MAX_REPEAT + 1) {
-                            Log.w(TAG, "tombol interaksi ditekan ${INTERACT_MAX_REPEAT}x tanpa hasil -> berhenti menekannya")
-                            hud("interaksi tak bereaksi, berhenti menekan")
-                        }
-                    } else {
-                        Log.d(TAG, "tombol interaksi (ke-$interactRepeats) -> tap (${btn.first.toInt()},${btn.second.toInt()})")
-                        hud("interaksi objek misi")
-                        tap(btn.first, btn.second)
-                        lastAction = System.currentTimeMillis()
-                        earlyCheckDone = false
-                        delay(D_SETTLE)
-                        continue
-                    }
-                }
+                if (tryTapInteractHand(shot, st)) continue
 
                 // 4. OCR tunggal di frame yang sama: Submit / Hand Over / Skip / Interact verb / Pathfinding.
-                when (val hit = findSubmitOrHandOver(shot)) {
-                    null -> { stuckPanelStreak = 0 }
-                    else -> {
-                        if (hit.first != "stuck_panel") stuckPanelStreak = 0
-                        if (hit.first == "stuck_panel") {
-                            stuckPanelStreak++
-                            if (stuckPanelStreak >= 2) {
-                                Log.w(TAG, "panel nyangkut terdeteksi di tengah Daily Mission → tutup paksa")
-                                hud("🧹 tutup panel nyangkut")
-                                closePanels()
-                                collapseTopToolbarIfOpen()
-                                stuckPanelStreak = 0
-                                lastAction = System.currentTimeMillis()
-                            }
-                            continue
-                        }
-                        if (hit.first == "resurrect") {
-                            resurrectCount++
-                            Log.w(TAG, "karakter mati di misi $missionNo (ke-$resurrectCount/$maxResurrectPerMission) -> tap Resurrect (${hit.second.first.toInt()},${hit.second.second.toInt()})")
-                            hud("💀 mati → Resurrect")
-                            tap(hit.second.first, hit.second.second)
-                            delay(D_TRANSPORT)
-                            if (resurrectCount >= maxResurrectPerMission) {
-                                Log.w(TAG, "mati ${resurrectCount}x di misi $missionNo -> hentikan misi agar tidak death-loop")
-                                return false
-                            }
-                            lastAction = System.currentTimeMillis()
-                            earlyCheckDone = false
-                            val t = readTracker()
-                            val e = t.dailyEntries.firstOrNull { !isSkippedQuest(it) }
-                            if (e != null) {
-                                tap(e.x, e.y)
-                                delay(D_SETTLE)
-                                tapFlyWing(2500L)
-                            }
-                            continue
-                        }
-                        if (hit.first == "submit") {
-                            Log.d(TAG, "dialog Submit muncul (misi $missionNo, ${System.currentTimeMillis() - start}ms)")
-                            return true
-                        }
-                        if (hit.first == "skip") {
-                            Log.d(TAG, "cutscene: tap Skip -> (${hit.second.first.toInt()},${hit.second.second.toInt()})")
-                            hud("lewati cutscene")
-                            tap(hit.second.first, hit.second.second)
-                            lastAction = System.currentTimeMillis()
-                            earlyCheckDone = false
-                            delay(D_SETTLE)
-                            continue
-                        }
-                        if (hit.first.startsWith("interact:")) {
-                            val lbl = hit.first.removePrefix("interact:")
-                            interactRepeats++
-                            if (interactRepeats > INTERACT_MAX_REPEAT) {
-                                if (interactRepeats == INTERACT_MAX_REPEAT + 1) {
-                                    Log.w(TAG, "tombol interaksi '$lbl' ditekan ${INTERACT_MAX_REPEAT}x tanpa hasil -> berhenti menekannya")
-                                    hud("interaksi '$lbl' tak bereaksi")
-                                }
-                            } else {
-                                Log.d(TAG, "tombol interaksi via teks '$lbl' (ke-$interactRepeats) -> tap (${hit.second.first.toInt()},${hit.second.second.toInt()})")
-                                hud("interaksi: $lbl")
-                                tap(hit.second.first, hit.second.second)
-                                lastAction = System.currentTimeMillis()
-                                delay(D_SETTLE)
-                            }
-                            continue
-                        }
-                        if (hit.first == "pathfinding") {
-                            lastAction = System.currentTimeMillis()
-                            earlyCheckDone = false
-                            hud("misi $missionNo: sedang jalan...")
-                            continue
-                        }
-                        // MISI TIPE HAND OVER (temuan user): NPC minta item diserahkan lewat
-                        // tombol hijau berlabel "Hand Over <nama item>".
-                        handOverRepeats++
-                        if (handOverRepeats > HANDOVER_MAX_REPEAT) {
-                            Log.w(TAG, "'${hit.first}' sudah ditekan ${handOverRepeats}x tanpa Submit -> berhenti menekan")
-                            hud("misi $missionNo: Hand Over tak bereaksi")
-                        } else {
-                            Log.d(TAG, "tombol '${hit.first}' -> serahkan item (${hit.second.first.toInt()},${hit.second.second.toInt()})")
-                            hud("misi $missionNo: serahkan item")
-                            tap(hit.second.first, hit.second.second)
-                            lastAction = System.currentTimeMillis()
-                            earlyCheckDone = false
-                            delay(D_SETTLE)
-                        }
-                        continue
-                    }
+                when (tryHandleSubmitOcr(shot, st, missionNo)) {
+                    SubmitIteration.NONE -> Unit
+                    SubmitIteration.CONTINUE -> continue
+                    SubmitIteration.STOP_MISSION -> return false
+                    SubmitIteration.SUBMIT -> return true
                 }
             } finally {
                 if (ownsShot && !shot.isRecycled) shot.recycle()
             }
 
             // Tidak ada aksi sekian lama -> cek apakah misi benar-benar maju atau auto-path terputus.
-            // Cek dini (25s) cepat memulihkan karakter yang diam pasca Fly Wing tanpa badge continue/auto-fight.
-            val now = System.currentTimeMillis()
-            val idleMs = now - lastAction
-            val shouldNormalCheck = idleMs >= NUDGE_AFTER_MS
-            val shouldEarlyCheck = !earlyCheckDone && idleMs >= EARLY_NUDGE_AFTER_MS
-            if (nudges < NUDGE_MAX && (shouldNormalCheck || shouldEarlyCheck)) {
-                val isEarly = !shouldNormalCheck
-                val t = readTracker()
-                val hasContinue = hasContinueBadge(t.rawTexts)
-
-                when (decideNudge(isEarly, lastTrackerFp, t.digits, hasContinue, lastAutoFightOn)) {
-                    NudgeDecision.CAPTURE_BASELINE -> {
-                        Log.d(TAG, "catat baseline tracker tertunda: '${t.digits}'")
-                        lastTrackerFp = t.digits
-                        earlyCheckDone = false
-                        // Beri jeda verifikasi singkat (10s) sebelum cek dini berikutnya.
-                        val recheckStart = now - (EARLY_NUDGE_AFTER_MS - BASELINE_RECHECK_MS)
-                        if (recheckStart > lastAction) lastAction = recheckStart
-                        continue
-                    }
-                    NudgeDecision.PROGRESS -> {
-                        Log.d(TAG, "angka tracker berubah ('$lastTrackerFp' -> '${t.digits}') -> misi maju")
-                        lastTrackerFp = t.digits
-                        lastAction = now
-                        earlyCheckDone = false
-                        continue
-                    }
-                    NudgeDecision.DEFER_TO_NORMAL -> {
-                        Log.d(TAG, "cek dini ${EARLY_NUDGE_AFTER_MS / 1000}s ditunda " +
-                            "(continue=$hasContinue, autoFight=$lastAutoFightOn) -> tunggu cek normal ${NUDGE_AFTER_MS / 1000}s")
-                        earlyCheckDone = true
-                        continue
-                    }
-                    NudgeDecision.NUDGE -> {
-                        if (t.digits.isNotEmpty()) lastTrackerFp = t.digits
-                        nudges++
-                        val e = t.dailyEntries.firstOrNull { !isSkippedQuest(it) }
-                        if (e != null) {
-                            val kindLabel = if (isEarly) "cek dini ${EARLY_NUDGE_AFTER_MS / 1000}s" else "diam ${NUDGE_AFTER_MS / 1000}s"
-                            Log.d(TAG, "$kindLabel -> tap ulang quest (nudge $nudges/$NUDGE_MAX)")
-                            hud("misi $missionNo: pancing tujuan berikutnya")
-                            tap(e.x, e.y)
-                            lastAction = System.currentTimeMillis()
-                            earlyCheckDone = false
-                            delay(D_SETTLE)
-
-                            val w = findWingDialog()
-                            if (w != null && w.kind == WingKind.FLY) {
-                                Log.d(TAG, "Fly Wing muncul akibat nudge -> TIDAK dipakai, ditutup")
-                                hud("lewati Fly Wing (map terkunci?)")
-                                tap(FLY_WING_CLOSE_X * canonW(), FLY_WING_CLOSE_Y * canonH())
-                                delay(D_SETTLE)
-                            }
-                            continue
-                        }
-                        Log.d(TAG, "nudge $nudges: tidak ada entry [Daily] terlihat")
-                        lastAction = System.currentTimeMillis()
-                        earlyCheckDone = false
-                    }
-                }
-            }
+            if (evaluateMissionNudge(st, missionNo)) continue
             val waited = (System.currentTimeMillis() - start) / 1000
-            hud("misi $missionNo - menunggu ${waited}s")
+            hud("misi $missionNo - menunggu ${waited}s") // iterasi tanpa aksi
         }
-        val idleS = (System.currentTimeMillis() - lastAction) / 1000
+        val idleS = (System.currentTimeMillis() - st.lastAction) / 1000
         val totalS = (System.currentTimeMillis() - start) / 1000
         Log.w(TAG, "TIMEOUT menunggu Submit misi $missionNo " +
             "(${idleS}s tanpa kemajuan, total ${totalS}s)")
+        return false
+    }
+
+    // 2. Fly Wing di tengah misi. True = aksi dilakukan, pemanggil lanjut ke iterasi berikutnya.
+    private suspend fun tryTapMidMissionFlyWing(shot: Bitmap, st: SubmitWaitState): Boolean {
+        val flyTmpl = getTemplate("map_icons/fly_wing.png")
+        val flyPos = if (flyTmpl == null) null else withContext(Dispatchers.Default) {
+            findTemplate(shot, flyTmpl, FLY_WING_RECT, FLY_WING_THRESHOLD)
+        }
+        if (flyPos == null) return false
+        Log.d(TAG, "Fly Wing di tengah misi -> tap Use (${flyUseX.toInt()},${flyUseY.toInt()})")
+        hud("🪽 terbang ke titik berikutnya")
+        tap(flyUseX, flyUseY)
+        st.lastAction = System.currentTimeMillis()
+        st.earlyCheckDone = false
+        // Tunggu >1.1s (di atas batas rate-limit takeScreenshot) lalu pastikan popup tutup;
+        // kalau masih ada, kalibrasi ulang koordinat Use via OCR.
+        delay(1100)
+        if (flyWingIconNow() != null) {
+            val hit = findWingDialog()
+            if (hit != null && hit.kind == WingKind.FLY) {
+                flyUseX = hit.x; flyUseY = hit.y
+                tap(hit.x, hit.y)
+            }
+        }
+        delay(D_TRANSPORT)
+        return true
+    }
+
+    // 3. Tombol interaksi (template ikon tangan). True = aksi dilakukan, pemanggil lanjut.
+    private suspend fun tryTapInteractHand(shot: Bitmap, st: SubmitWaitState): Boolean {
+        val handTmpl = getTemplate("map_icons/interact_hand.png")
+        val btn = if (handTmpl == null) null else withContext(Dispatchers.Default) {
+            findTemplate(shot, handTmpl, INTERACT_HAND_RECT, INTERACT_HAND_THRESHOLD)
+        }
+        if (btn == null) return false
+        interactRepeats++
+        if (interactRepeats > INTERACT_MAX_REPEAT) {
+            if (interactRepeats == INTERACT_MAX_REPEAT + 1) {
+                Log.w(TAG, "tombol interaksi ditekan ${INTERACT_MAX_REPEAT}x tanpa hasil -> berhenti menekannya")
+                hud("interaksi tak bereaksi, berhenti menekan")
+            }
+            return false
+        }
+        Log.d(TAG, "tombol interaksi (ke-$interactRepeats) -> tap (${btn.first.toInt()},${btn.second.toInt()})")
+        hud("interaksi objek misi")
+        tap(btn.first, btn.second)
+        st.lastAction = System.currentTimeMillis()
+        st.earlyCheckDone = false
+        delay(D_SETTLE)
+        return true
+    }
+
+    // 4. OCR tunggal di frame yang sama: Submit / Hand Over / Skip / Interact verb / Pathfinding.
+    private suspend fun tryHandleSubmitOcr(
+        shot: Bitmap,
+        st: SubmitWaitState,
+        missionNo: Int
+    ): SubmitIteration {
+        val hit = findSubmitOrHandOver(shot) ?: run {
+            st.stuckPanelStreak = 0
+            return SubmitIteration.NONE
+        }
+        if (hit.first != "stuck_panel") st.stuckPanelStreak = 0
+        if (hit.first == "stuck_panel") {
+            st.stuckPanelStreak++
+            if (st.stuckPanelStreak >= 2) {
+                Log.w(TAG, "panel nyangkut terdeteksi di tengah Daily Mission → tutup paksa")
+                hud("🧹 tutup panel nyangkut")
+                closePanels()
+                collapseTopToolbarIfOpen()
+                st.stuckPanelStreak = 0
+                st.lastAction = System.currentTimeMillis()
+            }
+            return SubmitIteration.CONTINUE
+        }
+        if (hit.first == "resurrect") {
+            st.resurrectCount++
+            Log.w(TAG, "karakter mati di misi $missionNo (ke-${st.resurrectCount}/$MAX_RESURRECT_PER_MISSION) -> tap Resurrect (${hit.second.first.toInt()},${hit.second.second.toInt()})")
+            hud("💀 mati → Resurrect")
+            tap(hit.second.first, hit.second.second)
+            delay(D_TRANSPORT)
+            if (st.resurrectCount >= MAX_RESURRECT_PER_MISSION) {
+                Log.w(TAG, "mati ${st.resurrectCount}x di misi $missionNo -> hentikan misi agar tidak death-loop")
+                return SubmitIteration.STOP_MISSION
+            }
+            st.lastAction = System.currentTimeMillis()
+            st.earlyCheckDone = false
+            val t = readTracker()
+            val e = t.dailyEntries.firstOrNull { !isSkippedQuest(it) }
+            if (e != null) {
+                tap(e.x, e.y)
+                delay(D_SETTLE)
+                tapFlyWing(2500L)
+            }
+            return SubmitIteration.CONTINUE
+        }
+        if (hit.first == "submit") {
+            Log.d(TAG, "dialog Submit muncul (misi $missionNo, ${System.currentTimeMillis() - st.start}ms)")
+            return SubmitIteration.SUBMIT
+        }
+        if (hit.first == "skip") {
+            Log.d(TAG, "cutscene: tap Skip -> (${hit.second.first.toInt()},${hit.second.second.toInt()})")
+            hud("lewati cutscene")
+            tap(hit.second.first, hit.second.second)
+            st.lastAction = System.currentTimeMillis()
+            st.earlyCheckDone = false
+            delay(D_SETTLE)
+            return SubmitIteration.CONTINUE
+        }
+        if (hit.first.startsWith("interact:")) {
+            val lbl = hit.first.removePrefix("interact:")
+            interactRepeats++
+            if (interactRepeats > INTERACT_MAX_REPEAT) {
+                if (interactRepeats == INTERACT_MAX_REPEAT + 1) {
+                    Log.w(TAG, "tombol interaksi '$lbl' ditekan ${INTERACT_MAX_REPEAT}x tanpa hasil -> berhenti menekannya")
+                    hud("interaksi '$lbl' tak bereaksi")
+                }
+            } else {
+                Log.d(TAG, "tombol interaksi via teks '$lbl' (ke-$interactRepeats) -> tap (${hit.second.first.toInt()},${hit.second.second.toInt()})")
+                hud("interaksi: $lbl")
+                tap(hit.second.first, hit.second.second)
+                st.lastAction = System.currentTimeMillis()
+                delay(D_SETTLE)
+            }
+            return SubmitIteration.CONTINUE
+        }
+        if (hit.first == "pathfinding") {
+            st.lastAction = System.currentTimeMillis()
+            st.earlyCheckDone = false
+            hud("misi $missionNo: sedang jalan...")
+            return SubmitIteration.CONTINUE
+        }
+        // MISI TIPE HAND OVER (temuan user): NPC minta item diserahkan lewat
+        // tombol hijau berlabel "Hand Over <nama item>".
+        handOverRepeats++
+        if (handOverRepeats > HANDOVER_MAX_REPEAT) {
+            Log.w(TAG, "'${hit.first}' sudah ditekan ${handOverRepeats}x tanpa Submit -> berhenti menekan")
+            hud("misi $missionNo: Hand Over tak bereaksi")
+        } else {
+            Log.d(TAG, "tombol '${hit.first}' -> serahkan item (${hit.second.first.toInt()},${hit.second.second.toInt()})")
+            hud("misi $missionNo: serahkan item")
+            tap(hit.second.first, hit.second.second)
+            st.lastAction = System.currentTimeMillis()
+            st.earlyCheckDone = false
+            delay(D_SETTLE)
+        }
+        return SubmitIteration.CONTINUE
+    }
+
+    // Cek dini (25s) cepat memulihkan karakter yang diam pasca Fly Wing tanpa badge continue/auto-fight.
+    // True = ada aksi nudge/baseline/progress, pemanggil lanjut ke iterasi berikutnya.
+    private suspend fun evaluateMissionNudge(st: SubmitWaitState, missionNo: Int): Boolean {
+        val now = System.currentTimeMillis()
+        val idleMs = now - st.lastAction
+        val shouldNormalCheck = idleMs >= NUDGE_AFTER_MS
+        val shouldEarlyCheck = !st.earlyCheckDone && idleMs >= EARLY_NUDGE_AFTER_MS
+        if (st.nudges >= NUDGE_MAX || !(shouldNormalCheck || shouldEarlyCheck)) return false
+
+        val isEarly = !shouldNormalCheck
+        val t = readTracker()
+        val hasContinue = hasContinueBadge(t.rawTexts)
+
+        when (decideNudge(isEarly, st.lastTrackerFp, t.digits, hasContinue, st.lastAutoFightOn)) {
+            NudgeDecision.CAPTURE_BASELINE -> {
+                Log.d(TAG, "catat baseline tracker tertunda: '${t.digits}'")
+                st.lastTrackerFp = t.digits
+                st.earlyCheckDone = false
+                // Beri jeda verifikasi singkat (10s) sebelum cek dini berikutnya.
+                val recheckStart = now - (EARLY_NUDGE_AFTER_MS - BASELINE_RECHECK_MS)
+                if (recheckStart > st.lastAction) st.lastAction = recheckStart
+                return true
+            }
+            NudgeDecision.PROGRESS -> {
+                Log.d(TAG, "angka tracker berubah ('${st.lastTrackerFp}' -> '${t.digits}') -> misi maju")
+                st.lastTrackerFp = t.digits
+                st.lastAction = now
+                st.earlyCheckDone = false
+                return true
+            }
+            NudgeDecision.DEFER_TO_NORMAL -> {
+                Log.d(TAG, "cek dini ${EARLY_NUDGE_AFTER_MS / 1000}s ditunda " +
+                    "(continue=$hasContinue, autoFight=${st.lastAutoFightOn}) -> tunggu cek normal ${NUDGE_AFTER_MS / 1000}s")
+                st.earlyCheckDone = true
+                return true
+            }
+            NudgeDecision.NUDGE -> {
+                if (t.digits.isNotEmpty()) st.lastTrackerFp = t.digits
+                st.nudges++
+                val e = t.dailyEntries.firstOrNull { !isSkippedQuest(it) }
+                if (e != null) {
+                    val kindLabel = if (isEarly) "cek dini ${EARLY_NUDGE_AFTER_MS / 1000}s" else "diam ${NUDGE_AFTER_MS / 1000}s"
+                    Log.d(TAG, "$kindLabel -> tap ulang quest (nudge ${st.nudges}/$NUDGE_MAX)")
+                    hud("misi $missionNo: pancing tujuan berikutnya")
+                    tap(e.x, e.y)
+                    st.lastAction = System.currentTimeMillis()
+                    st.earlyCheckDone = false
+                    delay(D_SETTLE)
+
+                    val w = findWingDialog()
+                    if (w != null && w.kind == WingKind.FLY) {
+                        Log.d(TAG, "Fly Wing muncul akibat nudge -> TIDAK dipakai, ditutup")
+                        hud("lewati Fly Wing (map terkunci?)")
+                        tap(FLY_WING_CLOSE_X * canonW(), FLY_WING_CLOSE_Y * canonH())
+                        delay(D_SETTLE)
+                    }
+                    return true
+                }
+                Log.d(TAG, "nudge ${st.nudges}: tidak ada entry [Daily] terlihat")
+                st.lastAction = System.currentTimeMillis()
+                st.earlyCheckDone = false
+            }
+        }
         return false
     }
 
