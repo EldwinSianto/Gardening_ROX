@@ -319,7 +319,8 @@ class DailyMissionRunner(
         // Pita hanya +-15px dari itu: versi longgar (0.58..0.78) membuat template mendarat
         // di (742,288) dengan SSD 7372 padahal popupnya TIDAK ADA, dan bot mengira ada misi
         // siap terbang.
-        private val FLY_WING_RECT = floatArrayOf(0.635f, 0.351f, 0.717f, 0.497f)
+        // (Definisi pindah VERBATIM ke FlyWingController.FLY_WING_RECT — nilai tidak berubah.)
+        internal val FLY_WING_RECT = FlyWingController.FLY_WING_RECT
 
         // Ambang khusus Fly Wing. Terukur: match ASLI 257-320, match PALSU 7372. Ambang umum
         // 14000 meloloskan keduanya; 2000 memberi jarak lebar ke kedua sisi.
@@ -460,234 +461,46 @@ class DailyMissionRunner(
     private suspend fun swipeFrac(x1: Float, y1: Float, x2: Float, y2: Float, dur: Long) =
         vision.swipeFrac(x1, y1, x2, y2, dur)
 
-    /**
-     * BUTTERFLY WING dan FLY WING adalah DUA BENDA BERBEDA (koreksi user), dan membedakannya
-     * butuh kehati-hatian karena string "butterfly wing" MENGANDUNG "fly wing" sebagai
-     * substring. Versi sebelumnya juga menerima kata "transport" sebagai penanda Butterfly,
-     * padahal KEDUA dialog memakainya — akibatnya Fly Wing salah dilabeli Butterfly di log
-     * dan alur berikutnya ikut salah.
-     *
-     *   BUTTERFLY WING : muncul sesudah Go Now saat karakter di LUAR kota.
-     *                    Mengantar ke PAPAN misi. Tombolnya "Confirm".
-     *   FLY WING       : muncul sesudah men-tap misi di quest tracker.
-     *                    Mengantar ke LOKASI misi. Tombolnya "Use".
-     *
-     * Fly Wing sekaligus PEMBEDA misi papan: menurut user, misi Mission Board pasti
-     * memunculkannya sedangkan quest harian lain (mis. Xavier) tidak.
-     *
-     * PENJAGA: "Confirm" juga nama tombol di dialog CAPTCHA, jadi Confirm hanya diterima
-     * kalau di frame yang SAMA benar-benar ada kata "butterfly".
-     */
-    private enum class WingKind { FLY, BUTTERFLY }
-
-    private data class WingHit(val kind: WingKind, val x: Float, val y: Float)
-
-    private suspend fun findWingDialog(): WingHit? {
-        val ocr = ocrProvider() ?: return null
-        val screen = captureStable() ?: return null
-        val w = screen.width.toFloat(); val h = screen.height.toFloat()
-        val res = try {
-            ocr.processImage(screen, includeAllConfidenceScores = true)
-        } catch (t: Throwable) {
-            Log.e(TAG, "OCR wing error: ${t.message}"); screen.recycle(); return null
-        }
-        screen.recycle()
-
-        val joined = norm(res.texts.joinToString(" "))
-        // URUTAN WAJIB butterfly dulu: "butterflywing" mengandung "flywing".
-        val kind = when {
-            joined.contains("butterfly") -> WingKind.BUTTERFLY
-            joined.contains("flywing") -> WingKind.FLY
-            else -> return null
-        }
-
-        val wantBtn = if (kind == WingKind.BUTTERFLY) "confirm" else "use"
-        for (i in res.texts.indices) {
-            if (norm(res.texts[i]) != wantBtn) continue
-            val r = res.boxes[i].boundingRect()
-            val cy = (r.top + r.bottom) / 2f
-            val cx = (r.left + r.right) / 2f
-            if (cy < h * WING_Y_MIN || cy > h * WING_Y_MAX) continue
-            if (kind == WingKind.FLY && cx < w * WING_X_MIN) continue
-            Log.d(TAG, "dialog ${kind.name} WING, tombol '$wantBtn' di (${cx.toInt()},${cy.toInt()})")
-            return WingHit(kind, cx, cy)
-        }
-        Log.d(TAG, "teks ${kind.name} WING terbaca tapi tombol '$wantBtn' tidak ketemu")
-        return null
+    // Blok Fly/Butterfly Wing (WingKind, WingHit, findWingDialog, findAnyTextIn, flyWingIconNow,
+    // awaitFlyWing, tapFlyWingNow, flyWingGone, tapFlyWing, tapWing, flyUseX/Y, flyWingTapped)
+    // pindah VERBATIM ke FlyWingController (Extract Class). Delegate 1-baris di bawah menjaga
+    // SEMUA pemanggil di file ini tetap tanpa perubahan — koordinat, threshold, timeout, retry,
+    // delay, dan log TAG identik 100%.
+    private val flyWing: FlyWingController by lazy {
+        FlyWingController(
+            capture = capture,
+            captureStable = { maxWaitMs -> captureStable(maxWaitMs) },
+            tap = tap,
+            ocrProvider = ocrProvider,
+            hud = hud,
+            getTemplate = { path -> getTemplate(path) },
+            findTemplate = { screen, tmpl, rectFrac, threshold ->
+                findTemplate(screen, tmpl, rectFrac, threshold)
+            },
+            setCanonDims = { w, h -> vision.lastW = w; vision.lastH = h },
+            norm = { s -> norm(s) }
+        )
     }
 
-    // Dimensi kanonik terakhir yang terlihat — dipakai mengubah fraksi jadi piksel tanpa
-    // memotret ulang. Diisi tiap findAnyTextIn/findTextBox berjalan. Disimpan di vision
-    // supaya canonW()/canonH() tetap sinkron dengan pemegang state-nya.
+    private suspend fun findWingDialog(): FlyWingController.WingHit? = flyWing.findWingDialog()
+
     private fun canonW() = vision.lastW
     private fun canonH() = vision.lastH
 
-    /**
-     * Teks APA PUN di dalam kotak (fraksi layar), beserta isinya. Dipakai untuk tombol yang
-     * posisinya tetap tapi labelnya berganti-ganti — teksnya ikut dikembalikan supaya label
-     * baru terlihat di log, bukan menghilang diam-diam.
-     */
-    private suspend fun findAnyTextIn(rect: FloatArray): Triple<Float, Float, String>? {
-        val ocr = ocrProvider() ?: return null
-        val screen = captureStable() ?: return null
-        val w = screen.width.toFloat(); val h = screen.height.toFloat()
-        val res = try {
-            ocr.processImage(screen, includeAllConfidenceScores = true)
-        } catch (t: Throwable) {
-            Log.e(TAG, "OCR rect error: ${t.message}"); screen.recycle(); return null
-        }
-        screen.recycle()
-        vision.lastW = w; vision.lastH = h
+    private suspend fun findAnyTextIn(rect: FloatArray): Triple<Float, Float, String>? =
+        flyWing.findAnyTextIn(rect)
 
-        for (i in res.texts.indices) {
-            val r = res.boxes[i].boundingRect()
-            val cx = (r.left + r.right) / 2f
-            val cy = (r.top + r.bottom) / 2f
-            if (cx < w * rect[0] || cx > w * rect[2]) continue
-            if (cy < h * rect[1] || cy > h * rect[3]) continue
-            val txt = res.texts[i].trim()
-            if (txt.isEmpty()) continue
-            return Triple(cx, cy, txt)
-        }
-        return null
-    }
+    private suspend fun flyWingIconNow(): Pair<Float, Float>? = flyWing.flyWingIconNow()
 
-    // FLY WING JALUR CEPAT — sasaran: tap misi sampai tap "Use" di bawah 1 detik.
-    //
-    // Versi lama memakan ~4-7 detik untuk SATU popup: jeda buta 1200ms, lalu OCR SATU LAYAR
-    // PENUH dua kali (sekali memastikan popupnya Fly Wing, sekali lagi mencari tombol Use)
-    // padahal pencarian pertama SUDAH mengembalikan koordinat tombolnya. Tiga sumber
-    // pemborosan itu dibuang di sini:
-    //
-    //   1. Jeda buta 1200ms -> poll. Bot bereaksi saat popup benar-benar muncul, bukan
-    //      selalu menunggu selama kasus terburuk.
-    //   2. OCR layar penuh -> template ikon Fly Wing. Bukan sekadar lebih murah: SSD asli
-    //      257-320 vs palsu 7372 membuatnya pembeda yang lebih TEGAS daripada teks.
-    //   3. captureStable -> SATU capture per poll. captureStable ada supaya template tidak
-    //      dicocokkan di frame yang masih beranimasi; di dalam poll, frame beranimasi cuma
-    //      berarti "belum" dan 60ms lagi diulang. Animasi menaikkan SSD, jadi salahnya
-    //      selalu ke arah aman (meleset, bukan match palsu).
-    //
-    // Sisa OCR-nya dibayar SEKALI SEUMUR PROSES. Popup ini modal berposisi tetap — buktinya
-    // FLY_WING_CLOSE_X/Y sudah lama dipakai sebagai koordinat mati — jadi begitu posisi
-    // "Use" terbaca sekali, posisi itu berlaku untuk sisa misi hari itu.
-    // Nilai awal = hasil kalibrasi TERUKUR di device (log: "kalibrasi tombol Use Fly Wing:
-    // (864,417)"), dinyatakan sebagai fraksi supaya tetap benar di ruang kanonik mana pun.
-    // Ini hanya TITIK MULAI, bukan kebenaran mati: kalau tap di situ tidak menutup popup,
-    // koordinatnya dibuang dan OCR mengkalibrasi ulang. Gunanya cuma satu — misi PERTAMA
-    // ikut lewat jalur cepat, tidak perlu membayar satu OCR layar penuh untuk belajar
-    // sesuatu yang sudah kita ukur.
-    @Volatile private var flyUseX = 0.675f * 1280f
-    @Volatile private var flyUseY = 0.579f * 720f
+    private suspend fun awaitFlyWing(timeoutMs: Long = WING_APPEAR_TIMEOUT_MS): Boolean =
+        flyWing.awaitFlyWing(timeoutMs)
 
-    /** Satu capture + satu template match, TANPA captureStable. Inti dari poll. */
-    private suspend fun flyWingIconNow(): Pair<Float, Float>? {
-        val tmpl = getTemplate("map_icons/fly_wing.png") ?: return null
-        // Capture gagal = anggap belum ada; poll berikutnya yang mengulang, bukan retry di sini.
-        val screen = capture() ?: return null
-        val pos = withContext(Dispatchers.Default) {
-            findTemplate(screen, tmpl, FLY_WING_RECT, FLY_WING_THRESHOLD)
-        }
-        screen.recycle()
-        return pos
-    }
+    private suspend fun tapFlyWingNow(): Boolean = flyWing.tapFlyWingNow()
 
-    /**
-     * Tunggu popup Fly Wing muncul. timeoutMs = 0 berarti "cek sekali, jangan menunggu" —
-     * dipakai di jalur yang dilewati berulang-ulang (poll Submit tiap 2 detik), di mana
-     * menunggu di sini akan memperlambat semua pemeriksaan lain.
-     */
-    private suspend fun awaitFlyWing(timeoutMs: Long = WING_APPEAR_TIMEOUT_MS): Boolean {
-        val start = System.currentTimeMillis()
-        var polls = 0
-        while (true) {
-            polls++
-            if (flyWingIconNow() != null) {
-                if (timeoutMs > 0) Log.d(TAG,
-                    "Fly Wing muncul setelah ${System.currentTimeMillis() - start}ms ($polls poll)")
-                return true
-            }
-            if (System.currentTimeMillis() - start >= timeoutMs) return false
-            delay(WING_POLL_MS)
-        }
-    }
+    private suspend fun tapFlyWing(timeoutMs: Long = WING_APPEAR_TIMEOUT_MS): Boolean =
+        flyWing.tapFlyWing(timeoutMs)
 
-    // Sudah ditekan di dalam selectMissionBoardQuest()? Menghindari tekan kedua yang
-    // percuma di loop misi.
-    @Volatile private var flyWingTapped = false
-
-    /**
-     * Tekan "Use" TANPA memoll dulu — dipakai tepat saat popup baru saja terlihat.
-     * Mengembalikan true hanya kalau popup terbukti tertutup sesudahnya.
-     */
-    private suspend fun tapFlyWingNow(): Boolean {
-        if (flyUseX <= 0f) return false
-        tap(flyUseX, flyUseY)
-        val gone = flyWingGone()
-        Log.d(TAG, "tap Use seketika (${flyUseX.toInt()},${flyUseY.toInt()}) -> " +
-            if (gone) "popup tertutup" else "popup MASIH ada")
-        return gone
-    }
-
-    /** Popup sudah tertutup? Inilah bukti tap "Use" benar-benar mengenai sasaran. */
-    private suspend fun flyWingGone(): Boolean {
-        val start = System.currentTimeMillis()
-        while (System.currentTimeMillis() - start < WING_GONE_TIMEOUT_MS) {
-            if (flyWingIconNow() == null) return true
-            delay(WING_POLL_MS)
-        }
-        return false
-    }
-
-    /**
-     * Tekan "Use" di popup Fly Wing. false = popupnya memang tidak ada.
-     *
-     * Koordinat tersimpan TIDAK dipercaya buta: sesudah ditekan, bot memastikan popupnya
-     * benar-benar hilang. Kalau masih ada, koordinat dibuang dan OCR mengkalibrasi ulang —
-     * jadi koordinat yang salah berongkos satu putaran, bukan misi yang macet diam-diam.
-     */
-    private suspend fun tapFlyWing(timeoutMs: Long = WING_APPEAR_TIMEOUT_MS): Boolean {
-        if (!awaitFlyWing(timeoutMs)) return false
-
-        if (flyUseX > 0f) {
-            tap(flyUseX, flyUseY)
-            if (flyWingGone()) {
-                Log.d(TAG, "tap Use Fly Wing lewat koordinat tersimpan -> popup tertutup")
-                return true
-            }
-            Log.w(TAG, "koordinat Use tersimpan tidak menutup popup -> kalibrasi ulang lewat OCR")
-            flyUseX = -1f
-        }
-
-        val hit = findWingDialog()
-        if (hit == null || hit.kind != WingKind.FLY) {
-            Log.w(TAG, "ikon Fly Wing terlihat tapi tombol Use tidak terbaca OCR")
-            return false
-        }
-        flyUseX = hit.x; flyUseY = hit.y
-        Log.d(TAG, "kalibrasi tombol Use Fly Wing: (${hit.x.toInt()},${hit.y.toInt()})" +
-            " -> misi berikutnya lewat jalur cepat")
-        tap(hit.x, hit.y)
-        return true
-    }
-
-    /**
-     * Tekan tombol popup wing JENIS TERTENTU, beberapa kali percobaan.
-     * Percobaan berulang PENTING: pencarian dan penekanan memakai potret layar yang berbeda,
-     * dan popup sempat hilang di celah itu (terlihat di log device).
-     */
-    private suspend fun tapWing(want: WingKind): Boolean {
-        repeat(WING_FIND_TRIES) { attempt ->
-            val hit = findWingDialog()
-            if (hit != null && hit.kind == want) {
-                Log.d(TAG, "tap ${want.name} WING -> (${hit.x.toInt()},${hit.y.toInt()})")
-                tap(hit.x, hit.y)
-                return true
-            }
-            if (attempt < WING_FIND_TRIES - 1) delay(800)
-        }
-        return false
-    }
+    private suspend fun tapWing(want: FlyWingController.WingKind): Boolean = flyWing.tapWing(want)
 
     /**
      * Lewati cutscene dialog kalau tombol Skip terlihat (temuan user).
@@ -826,7 +639,7 @@ class DailyMissionRunner(
 
     private suspend fun selectMissionBoardQuest(): Boolean {
         lastScanDailySeen = 0
-        flyWingTapped = false
+        flyWing.flyWingTapped = false
         scrollTrackerToTop()
         // Dua daftar "sudah dicoba" dengan umur berbeda, sesuai keandalan kuncinya:
         // teks bertahan sepanjang penyisiran, posisi hanya sampai gulungan berikutnya.
@@ -876,7 +689,7 @@ class DailyMissionRunner(
                     // berikutnya): men-tap entry quest memicu auto-path, dan begitu pathing
                     // jalan game menarik kembali tawaran transportnya. Memoll ulang dulu
                     // sebelum menekan justru yang menciptakan kegagalannya.
-                    flyWingTapped = tapFlyWingNow()
+                    flyWing.flyWingTapped = tapFlyWingNow()
                     return true
                 }
                 Log.d(TAG, "Fly Wing tidak muncul -> bukan misi papan, baca ulang tracker")
@@ -1035,9 +848,9 @@ class DailyMissionRunner(
             findTemplate(shot, flyTmpl, FLY_WING_RECT, FLY_WING_THRESHOLD)
         }
         if (flyPos == null) return false
-        Log.d(TAG, "Fly Wing di tengah misi -> tap Use (${flyUseX.toInt()},${flyUseY.toInt()})")
+        Log.d(TAG, "Fly Wing di tengah misi -> tap Use (${flyWing.flyUseX.toInt()},${flyWing.flyUseY.toInt()})")
         hud("🪽 terbang ke titik berikutnya")
-        tap(flyUseX, flyUseY)
+        tap(flyWing.flyUseX, flyWing.flyUseY)
         st.lastAction = System.currentTimeMillis()
         st.earlyCheckDone = false
         // Tunggu >1.1s (di atas batas rate-limit takeScreenshot) lalu pastikan popup tutup;
@@ -1045,8 +858,8 @@ class DailyMissionRunner(
         delay(1100)
         if (flyWingIconNow() != null) {
             val hit = findWingDialog()
-            if (hit != null && hit.kind == WingKind.FLY) {
-                flyUseX = hit.x; flyUseY = hit.y
+            if (hit != null && hit.kind == FlyWingController.WingKind.FLY) {
+                flyWing.flyUseX = hit.x; flyWing.flyUseY = hit.y
                 tap(hit.x, hit.y)
             }
         }
@@ -1225,7 +1038,7 @@ class DailyMissionRunner(
                     delay(D_SETTLE)
 
                     val w = findWingDialog()
-                    if (w != null && w.kind == WingKind.FLY) {
+                    if (w != null && w.kind == FlyWingController.WingKind.FLY) {
                         Log.d(TAG, "Fly Wing muncul akibat nudge -> TIDAK dipakai, ditutup")
                         hud("lewati Fly Wing (map terkunci?)")
                         tap(FLY_WING_CLOSE_X * canonW(), FLY_WING_CLOSE_Y * canonH())
@@ -1325,7 +1138,7 @@ class DailyMissionRunner(
                     Log.d(TAG, "tidak ada misi Mission Board tersisa -> SELESAI ($done misi)")
                     return done
                 }
-                if (!flyWingTapped) {
+                if (!flyWing.flyWingTapped) {
                     hud("misi $no: Fly Wing")
                     // Gagal menekan Fly Wing BUKAN alasan membatalkan seluruh daily.
                     //
@@ -1391,7 +1204,7 @@ class DailyMissionRunner(
             tapTemplate = { assetPath, label, rect, tries, thr -> tapTemplate(assetPath, label, rect, tries, thr) },
             findTextBox = { needle, yMin, yMax, xMin -> findTextBox(needle, yMin, yMax, xMin) },
             tapTextButton = { needle, yMin, yMax, xMin -> tapTextButton(needle, yMin, yMax, xMin) },
-            tapButterflyWing = { tapWing(WingKind.BUTTERFLY) },
+            tapButterflyWing = { tapWing(FlyWingController.WingKind.BUTTERFLY) },
             abort = { reason -> abort(reason) },
             collapseTopToolbarIfOpen = { collapseTopToolbarIfOpen() },
             canonW = { canonW() },
