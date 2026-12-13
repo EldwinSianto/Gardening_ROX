@@ -47,6 +47,8 @@ import com.roxgarden.io.TouchDispatcher
 import com.roxgarden.ui.BotHud
 import com.roxgarden.ui.DebugOverlayManager
 import com.roxgarden.ui.FloatingControlManager
+import com.roxgarden.ui.ServiceNotificationHelper
+import com.roxgarden.core.ServiceDiagnostics
 import com.roxgarden.captcha.CaptchaSolver
 import com.roxgarden.core.BotConfig
 import com.roxgarden.core.BotDecision
@@ -1468,64 +1470,19 @@ class GardenService : AccessibilityService() {
 
     private fun setupMediaProjection(data: Intent) = screenCapturer.setupMediaProjection(data)
 
-    private fun buildNotification(): Notification {
-        val channelId = "roxgarden_channel"
-        val channel = NotificationChannel(channelId, "RoxGarden Service", NotificationManager.IMPORTANCE_LOW)
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        return Notification.Builder(this, channelId)
-            .setContentTitle("RoxGarden")
-            .setContentText("Gardening berjalan...")
-            .setSmallIcon(android.R.drawable.ic_menu_crop)
-            .build()
-    }
+    // Notifikasi (foreground, alert, capture mati, auto-resume) dipindah ke
+    // ServiceNotificationHelper (Extract Class) — teks & ID tidak berubah.
+    private val notificationHelper by lazy { ServiceNotificationHelper(this) }
 
-    // Notifikasi alert (importance HIGH) yang membuka app saat di-tap.
-    private fun postAlert(title: String, text: String, bigText: String) {
-        val channelId = "roxgarden_alert"
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel(channelId, "RoxGarden Alert", NotificationManager.IMPORTANCE_HIGH)
-        )
-        val tapIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val pi = android.app.PendingIntent.getActivity(
-            this, 0, tapIntent,
-            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
-        )
-        val notif = Notification.Builder(this, channelId)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(bigText))
-            .setSmallIcon(android.R.drawable.stat_notify_error)
-            .setContentIntent(pi)
-            .setAutoCancel(true)
-            .build()
-        nm.notify(2, notif)
-    }
+    private fun buildNotification(): Notification = notificationHelper.buildNotification()
+
+    private fun postAlert(title: String, text: String, bigText: String) =
+        notificationHelper.postAlert(title, text, bigText)
 
     // Screen capture mati (projection putus) padahal loop masih jalan.
-    private fun notifyCaptureDead() {
-        Log.w(TAG, "Screen capture mati $captureFailStreak× beruntun → notifikasi user")
-        postAlert(
-            "⚠️ Screen capture mati",
-            "MediaProjection putus — buka app & tekan START GARDENING lagi.",
-            "Bot tidak bisa membaca layar (capture gagal $captureFailStreak× beruntun). " +
-            "Buka RoxGarden, tekan STOP lalu START GARDENING, dan izinkan screen capture."
-        )
-    }
+    private fun notifyCaptureDead() = notificationHelper.notifyCaptureDead(captureFailStreak)
 
-    // Proses bot sempat dibunuh sistem → sudah bangkit sendiri (capture root/screenshot API
-    // tak butuh izin ulang). Notifikasi ini informasional — kalau sering muncul, sistemnya
-    // memang agresif membunuh (RAM sempit / battery optimization).
-    private fun notifyAutoResumed() {
-        postAlert(
-            "✅ Bot bangkit sendiri",
-            "Proses sempat dibunuh sistem — bot sudah jalan lagi otomatis.",
-            "Tidak perlu tindakan. Kalau notifikasi ini sering muncul, kecualikan RoxGarden dari " +
-            "battery optimization dan pastikan RAM device cukup."
-        )
-    }
+    private fun notifyAutoResumed() = notificationHelper.notifyAutoResumed()
 
     // Instrumentasi timing — sebelum ini tidak ada satu pun pengukuran di kode, jadi semua
     // konstanta delay adalah tebakan. Dibaca lewat HUD (baris bawah) & dialog DIAGNOSA.
@@ -1549,48 +1506,58 @@ class GardenService : AccessibilityService() {
             sb.appendLine("Display game: id=$gameDisplayId, asli ${touchDispatcher.realScreenWidth.toInt()}×${touchDispatcher.realScreenHeight.toInt()}")
 
             val bmp = captureScreen()
-            if (bmp == null) {
-                sb.appendLine("Capture: GAGAL ← INI MASALAHNYA")
-                if (Build.VERSION.SDK_INT < 30 && !root)
-                    sb.appendLine("  Android <11 tanpa root: nyalakan ROOT di panel cloud phone, atau STOP→START dan izinkan screen capture")
-                if (Build.VERSION.SDK_INT < 30 && root)
-                    sb.appendLine("  Root ada tapi screencap gagal — cek apakah su benar-benar di-grant untuk RoxGarden")
-            } else {
-                val varc = frameVariance(bmp)
-                sb.appendLine("Capture: OK via ${screenCapturer.lastCaptureSource}")
-                sb.appendLine("  kanonik ${bmp.width}×${bmp.height}, variance=${"%.0f".format(varc)}" +
-                    if (varc < 1.0) " ← LAYAR BLANK (capture jalan tapi isinya kosong)" else "")
+            var captureSource = ""
+            var captureWidth = 0
+            var captureHeight = 0
+            var captureVariance = 0.0
+            var ocrReadyForReport = false
+            var ocrText = ""
+            if (bmp != null) {
+                captureVariance = frameVariance(bmp)
+                captureSource = screenCapturer.lastCaptureSource
+                captureWidth = bmp.width
+                captureHeight = bmp.height
                 val ocr = ocrProcessor
                 if (ocr == null) {
-                    sb.appendLine("OCR: BELUM SIAP (model masih loading / gagal load)")
+                    ocrReadyForReport = false
                 } else {
-                    val txt = try {
+                    ocrReadyForReport = true
+                    ocrText = try {
                         ocr.processImage(bmp, includeAllConfidenceScores = true)
                             .texts.take(12).joinToString(" | ")
                     } catch (t: Throwable) { "ERROR: ${t.message}" }
-                    sb.appendLine("OCR baca: ${txt.ifBlank { "(kosong — game tidak terlihat?)" }}")
                 }
                 bmp.recycle()
             }
-            sb.appendLine("Mode: ${currentMode()}, dalam window gardening: ${if (shouldGardenNow()) "YA" else "TIDAK"}")
-            sb.appendLine("Fase aktif: ${orchestrator.phase.badge}")
-            sb.appendLine("Config: ${BotConfig.summary(BotConfig.load(this@GardenService))}")
-            sb.appendLine("Carnival: ${carnivalScanner.lastSummary()}")
-            // Timing per langkah — di device tanpa adb ini pengganti logcat untuk menilai
-            // di mana waktu siklus sebenarnya habis.
-            sb.appendLine("Shell root persisten: ${if (screenCapturer.isRootShellOpen) "AKTIF" else "tidak (pakai fork per-capture)"}")
-            sb.appendLine("Jalur tap: ${rootTouch.statusSummary(root, gameDisplayId)}")
-            sb.appendLine("Timing per langkah:")
-            sb.appendLine(perf.report())
-            sb.appendLine(harvestRunner.pickupReportLine())
-            val audit = perf.countersReport()
-            if (audit.isNotEmpty()) {
-                sb.appendLine("Audit template vs OCR (fast-path):")
-                sb.appendLine(audit)
-            }
-            sb.appendLine("Riwayat 15 tap terakhir:")
-            sb.appendLine(tapTracker.recentReport(15))
-            cb(sb.toString())
+            val report = ServiceDiagnostics.formatReport(
+                ServiceDiagnostics.DiagnosticsSnapshot(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    release = Build.VERSION.RELEASE,
+                    botRunning = isRunning,
+                    root = root,
+                    gameDisplayId = gameDisplayId,
+                    realScreenWidth = touchDispatcher.realScreenWidth.toInt(),
+                    realScreenHeight = touchDispatcher.realScreenHeight.toInt(),
+                    captureOk = bmp != null,
+                    captureSource = captureSource,
+                    captureWidth = captureWidth,
+                    captureHeight = captureHeight,
+                    captureVariance = captureVariance,
+                    ocrReady = ocrReadyForReport,
+                    ocrText = ocrText,
+                    mode = currentMode().toString(),
+                    inGardeningWindow = shouldGardenNow(),
+                    phaseBadge = orchestrator.phase.badge,
+                    configSummary = BotConfig.summary(BotConfig.load(this@GardenService)),
+                    carnivalSummary = carnivalScanner.lastSummary(),
+                    rootShellOpen = screenCapturer.isRootShellOpen,
+                    tapPathSummary = rootTouch.statusSummary(root, gameDisplayId),
+                    timingReport = perf.report(),
+                    pickupReportLine = harvestRunner.pickupReportLine(),
+                    auditReport = perf.countersReport()
+                )
+            )
+            cb(report + tapTracker.recentReport(15))
         }
     }
 
