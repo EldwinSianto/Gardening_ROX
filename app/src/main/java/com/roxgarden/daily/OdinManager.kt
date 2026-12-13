@@ -104,14 +104,9 @@ class OdinManager(
         private const val FLY_USE_Y = 0.579f
         private const val MAX_FLY_WING_TAPS_PER_TRIP = 2
 
-        // Tombol Auto-Fight (sama dengan pengukuran di DailyMissionRunner: ON 93%, OFF 33%).
-        private const val AUTO_FIGHT_X = 0.641f
-        private const val AUTO_FIGHT_Y = 0.760f
-        private val AUTO_FIGHT_RECT = floatArrayOf(0.625f, 0.729f, 0.656f, 0.785f)
+        // Tombol Auto-Fight & koordinat popup "All Monsters" pindah ke AutoFightController;
+        // hanya threshold cyan yang masih dipakai logika pemantauan pembakaran Odin di sini.
         private const val AUTO_FIGHT_CYAN_RATIO = 0.65f
-        // Tombol lingkaran kanan baris "All Monsters" di popup "Auto attack nearby monsters".
-        private const val AUTO_ALL_MONSTERS_BTN_X = 0.879f
-        private const val AUTO_ALL_MONSTERS_BTN_Y = 0.498f
 
         // Parameter pemantauan pembakaran Odin di spot monster:
         private const val BURN_POLL_MS = 8_000L
@@ -404,118 +399,25 @@ class OdinManager(
         return if (avg <= threshold) (bestDx + tw / 2f) to (bestDy + th / 2f) else null
     }
 
-    private fun autoFightCyanRatio(screen: Bitmap): Float {
-        val w = screen.width; val h = screen.height
-        val x0 = (AUTO_FIGHT_RECT[0] * w).toInt().coerceIn(0, w - 1)
-        val y0 = (AUTO_FIGHT_RECT[1] * h).toInt().coerceIn(0, h - 1)
-        val x1 = (AUTO_FIGHT_RECT[2] * w).toInt().coerceIn(x0, w - 1)
-        val y1 = (AUTO_FIGHT_RECT[3] * h).toInt().coerceIn(y0, h - 1)
-        var cyan = 0; var total = 0
-        var y = y0
-        while (y <= y1) {
-            var x = x0
-            while (x <= x1) {
-                val p = screen.getPixel(x, y)
-                val g = p shr 8 and 0xff
-                val b = p and 0xff
-                if (b > 160 && g > 130) cyan++
-                total++
-                x += 2
-            }
-            y += 2
-        }
-        return if (total == 0) 0f else cyan.toFloat() / total
+    // Kontrol Auto-Fight diekstrak ke AutoFightController (Extract Class);
+    // delegate 1-baris di bawah menjaga API internal OdinManager tetap 100% kompatibel.
+    private val autoFightController: AutoFightController by lazy {
+        AutoFightController(
+            captureRetry = { captureRetry() },
+            tap = tap,
+            ocrProvider = ocrProvider,
+            norm = { s -> norm(s) }
+        )
     }
 
-    /**
-     * Cek apakah popup "Auto attack nearby monsters" sedang terbuka dan kembalikan
-     * koordinat Y baris "All Monsters" (layar penuh), atau null jika popup tertutup.
-     * Penting: TIDAK me-recycle [screen] karena pemanggil yang memegangnya.
-     */
-    private fun findAutoAttackAllMonstersY(screen: Bitmap): Float? {
-        val ocr = ocrProvider() ?: return null
-        val w = screen.width; val h = screen.height
-        val x0 = (w * 0.65f).toInt().coerceIn(0, w - 1)
-        val y0 = (h * 0.36f).toInt().coerceIn(0, h - 1)
-        val cw = (w * 0.30f).toInt().coerceAtLeast(1).coerceAtMost(w - x0)
-        val ch = (h * 0.36f).toInt().coerceAtLeast(1).coerceAtMost(h - y0)
-        val crop = try {
-            Bitmap.createBitmap(screen, x0, y0, cw, ch)
-        } catch (_: Throwable) {
-            return null
-        }
-        val res = try {
-            ocr.processImage(crop, includeAllConfidenceScores = true)
-        } catch (_: Throwable) {
-            null
-        } finally {
-            crop.recycle()
-        } ?: return null
+    private fun autoFightCyanRatio(screen: Bitmap): Float =
+        autoFightController.autoFightCyanRatio(screen)
 
-        for (i in res.texts.indices) {
-            val n = norm(res.texts[i])
-            if (n.contains("allmonsters") || n.contains("allmonster")) {
-                val r = res.boxes[i].boundingRect()
-                return y0 + (r.top + r.bottom) / 2f
-            }
-        }
-        val joined = norm(res.texts.joinToString(" "))
-        if (joined.contains("autoattack") || joined.contains("nearbymonsters")) {
-            return AUTO_ALL_MONSTERS_BTN_Y * h
-        }
-        return null
-    }
+    private fun findAutoAttackAllMonstersY(screen: Bitmap): Float? =
+        autoFightController.findAutoAttackAllMonstersY(screen)
 
     private suspend fun setAutoFight(wantOn: Boolean) {
-        repeat(3) { attempt ->
-            val screen = captureRetry() ?: return
-            val w = screen.width.toFloat(); val h = screen.height.toFloat()
-            val ratio = autoFightCyanRatio(screen)
-            val isOn = ratio >= AUTO_FIGHT_CYAN_RATIO
-            if (!wantOn) {
-                screen.recycle()
-                if (!isOn) return
-                Log.d(TAG, "auto-fight MATIKAN (ke-${attempt + 1}/3)")
-                tap(AUTO_FIGHT_X * w, AUTO_FIGHT_Y * h)
-                delay(1100)
-                return@repeat
-            }
-
-            Log.d(TAG, "auto-fight check (ke-${attempt + 1}/3): ratio=${"%.2f".format(ratio)} isOn=$isOn wantOn=true")
-            if (isOn) {
-                screen.recycle()
-                return
-            }
-
-            // Saat OFF, mengetuk "auto" hanya membuka popup "Auto attack nearby monsters";
-            // kita harus mengetuk tombol bulat "All Monsters" di kanan agar battle benar-benar mulai.
-            val popupY = findAutoAttackAllMonstersY(screen)
-            screen.recycle()
-
-            if (popupY == null) {
-                Log.d(TAG, "auto-fight NYALAKAN: buka popup auto-attack (ke-${attempt + 1}/3)")
-                tap(AUTO_FIGHT_X * w, AUTO_FIGHT_Y * h)
-                delay(1100)
-                val popupScreen = captureRetry()
-                val targetY = if (popupScreen != null) {
-                    try {
-                        findAutoAttackAllMonstersY(popupScreen) ?: (AUTO_ALL_MONSTERS_BTN_Y * h)
-                    } finally {
-                        popupScreen.recycle()
-                    }
-                } else {
-                    AUTO_ALL_MONSTERS_BTN_Y * h
-                }
-                Log.d(TAG, "auto-fight NYALAKAN: pilih All Monsters di (${(AUTO_ALL_MONSTERS_BTN_X * w).toInt()}, ${targetY.toInt()})")
-                tap(AUTO_ALL_MONSTERS_BTN_X * w, targetY)
-                delay(1100)
-            } else {
-                // Popup sudah terbuka -> jangan ketuk tombol "auto" lagi (malah menutup popup).
-                Log.d(TAG, "auto-fight popup sudah terbuka -> langsung pilih All Monsters di (${(AUTO_ALL_MONSTERS_BTN_X * w).toInt()}, ${popupY.toInt()})")
-                tap(AUTO_ALL_MONSTERS_BTN_X * w, popupY)
-                delay(1100)
-            }
-        }
+        autoFightController.setAutoFight(wantOn)
     }
 
     /**
