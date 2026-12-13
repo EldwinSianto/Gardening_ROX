@@ -63,20 +63,13 @@ class TextClassifier(
 
         // Create tensor
         val shape = longArrayOf(batchSize.toLong(), 3, IMG_HEIGHT.toLong(), IMG_WIDTH.toLong())
-        val inputTensor = OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputArray), shape)
 
-        // Run inference
-        val inputs = mapOf(session.inputNames.first() to inputTensor)
-        val outputs = session.run(inputs)
-        val output = outputs[0] as OnnxTensor
-
-        // Decode results
-        val results = decodeOutput(output, batchSize)
-
-        output.close()
-        inputTensor.close()
-
-        return results
+        // Run inference + decode dengan penutupan resource terjamin
+        return TextRecognizer.runWithAutoClose(
+            { OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputArray), shape) },
+            { inputTensor -> session.run(mapOf(session.inputNames.first() to inputTensor)) },
+            { outputs -> decodeOutput(outputs[0] as OnnxTensor, batchSize) }
+        )
     }
 
     private fun preprocessImage(

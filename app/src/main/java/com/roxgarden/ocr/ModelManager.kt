@@ -10,6 +10,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 private data class ModelAsset(
@@ -66,6 +68,108 @@ class ModelManager(private val context: Context) {
         private const val CAPTCHA_CACHE_DIR = "ocr_captcha"
         private val CAPTCHA_FILES = listOf("rec.onnx", "dict.txt")
         private const val CAPTCHA_VERSION = "captcha-rec-v1"
+
+        /**
+         * Menyalin aset model ke [dir] dengan two-phase staging atomik (semua file disalin ke `.tmp`
+         * dulu, baru di-move serentak setelah semuanya sukses) dan menyegarkan cache otomatis saat
+         * [version] berubah. Murni JVM (tanpa android.util.Log) agar dapat diuji unit test langsung.
+         */
+        internal fun extractAssetsAtomically(
+            dir: File,
+            version: String,
+            filenames: List<String>,
+            openStream: (String) -> InputStream
+        ): Boolean {
+            if (filenames.isEmpty()) return false
+            if (!dir.exists() && !dir.mkdirs()) return false
+            if (!dir.isDirectory) return false
+
+            val versionFile = File(dir, VERSION_FILE_NAME)
+            val storedVersion = runCatching { versionFile.readText(Charsets.UTF_8).trim() }.getOrNull()
+            val versionMismatch = storedVersion != version
+
+            if (!versionMismatch && filenames.all { isCompleteAsset(File(dir, it)) }) {
+                return true
+            }
+
+            val staged = mutableListOf<Pair<File, File>>()
+            try {
+                // Fase 1: stage seluruh file yang perlu diperbarui ke file sementara.
+                for (filename in filenames) {
+                    val target = File(dir, filename)
+                    if (!versionMismatch && isCompleteAsset(target)) continue
+
+                    val tempFile = File.createTempFile("tmp_${filename}_", ".tmp", dir)
+                    var stagedOk = false
+                    try {
+                        openStream(filename).use { input ->
+                            FileOutputStream(tempFile).use { output ->
+                                copyStreamTo(input, output)
+                            }
+                        }
+                        if (tempFile.length() <= 0L) return false
+                        staged.add(tempFile to target)
+                        stagedOk = true
+                    } finally {
+                        if (!stagedOk) runCatching { tempFile.delete() }
+                    }
+                }
+
+                // Fase 2: setelah semua file lengkap di .tmp, ganti file target secara atomik.
+                for ((tempFile, target) in staged) {
+                    if (!replaceAtomically(tempFile, target)) return false
+                }
+                staged.clear()
+
+                return writeVersionMarkerAtomically(dir, versionFile, version)
+            } catch (_: Exception) {
+                return false
+            } finally {
+                for ((tempFile, _) in staged) {
+                    if (tempFile.exists()) runCatching { tempFile.delete() }
+                }
+            }
+        }
+
+        private fun isCompleteAsset(file: File): Boolean = file.isFile && file.length() > 0L
+
+        private fun replaceAtomically(src: File, dst: File): Boolean {
+            return try {
+                Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                true
+            } catch (_: Exception) {
+                runCatching { src.delete() }
+                false
+            }
+        }
+
+        private fun writeVersionMarkerAtomically(dir: File, versionFile: File, version: String): Boolean {
+            var tempFile: File? = null
+            var replaced = false
+            return try {
+                tempFile = File.createTempFile("tmp_${VERSION_FILE_NAME}_", ".tmp", dir)
+                FileOutputStream(tempFile).use { output ->
+                    output.write(version.toByteArray(Charsets.UTF_8))
+                    output.flush()
+                }
+                replaced = replaceAtomically(tempFile, versionFile)
+                replaced
+            } catch (_: Exception) {
+                false
+            } finally {
+                if (!replaced) tempFile?.let { if (it.exists()) runCatching { it.delete() } }
+            }
+        }
+
+        private fun copyStreamTo(input: InputStream, output: FileOutputStream) {
+            val buffer = ByteArray(BUFFER_SIZE)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                output.write(buffer, 0, read)
+            }
+            output.flush()
+        }
     }
 
     private val cacheDirectory: File by lazy {
@@ -118,20 +222,15 @@ class ModelManager(private val context: Context) {
                 return@withLock null
             }
 
-            if (!captchaDirectory.exists()) captchaDirectory.mkdirs()
-            for (filename in CAPTCHA_FILES) {
-                val target = File(captchaDirectory, filename)
-                if (!target.exists()) {
-                    try {
-                        assetMan.open("$ASSETS_CAPTCHA_DIR/$filename").use { input ->
-                            FileOutputStream(target).use { output -> input.copyTo(output) }
-                        }
-                        Log.d(TAG, "Extracted assets/$ASSETS_CAPTCHA_DIR/$filename → ${target.absolutePath}")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Failed to extract captcha $filename: ${e.message}")
-                        return@withLock null
-                    }
-                }
+            val extracted = extractAssetsAtomically(
+                dir = captchaDirectory,
+                version = CAPTCHA_VERSION,
+                filenames = CAPTCHA_FILES
+            ) { name -> assetMan.open("$ASSETS_CAPTCHA_DIR/$name") }
+
+            if (!extracted) {
+                Log.e(TAG, "Failed to extract captcha models from assets/$ASSETS_CAPTCHA_DIR")
+                return@withLock null
             }
 
             ModelFiles(
@@ -164,23 +263,15 @@ class ModelManager(private val context: Context) {
             return null
         }
 
-        if (!overrideDirectory.exists()) overrideDirectory.mkdirs()
+        val extracted = extractAssetsAtomically(
+            dir = overrideDirectory,
+            version = OVERRIDE_VERSION,
+            filenames = OVERRIDE_FILES
+        ) { name -> assetMan.open("$ASSETS_OVERRIDE_DIR/$name") }
 
-        for (filename in OVERRIDE_FILES) {
-            val target = File(overrideDirectory, filename)
-            if (!target.exists()) {
-                try {
-                    assetMan.open("$ASSETS_OVERRIDE_DIR/$filename").use { input ->
-                        FileOutputStream(target).use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    Log.d(TAG, "Extracted assets/$ASSETS_OVERRIDE_DIR/$filename → ${target.absolutePath}")
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to extract $filename: ${e.message}")
-                    return null
-                }
-            }
+        if (!extracted) {
+            Log.e(TAG, "Failed to extract English override models from assets/$ASSETS_OVERRIDE_DIR")
+            return null
         }
 
         return ModelFiles(

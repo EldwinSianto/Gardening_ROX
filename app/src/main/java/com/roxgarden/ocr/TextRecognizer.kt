@@ -28,6 +28,31 @@ class TextRecognizer(
         private const val IMG_WIDTH = 320
         private const val BATCH_SIZE = 6
         private const val MIN_SPAN_RATIO = 1e-3f
+
+        /**
+         * Menjalankan satu siklus inferensi ONNX dengan jaminan penutupan resource:
+         * - [input] selalu ditutup, bahkan jika [runSession] atau [decode] melempar exception.
+         * - [output] (mis. `OrtSession.Result`, yang menutup semua tensor output-nya) selalu
+         *   ditutup, bahkan jika [decode] melempar exception.
+         * Exception asli tidak ditelan; ia diteruskan apa adanya.
+         */
+        internal fun <I : AutoCloseable, O : AutoCloseable, R> runWithAutoClose(
+            createInput: () -> I,
+            runSession: (I) -> O,
+            decode: (O) -> R
+        ): R {
+            val input = createInput()
+            try {
+                val output = runSession(input)
+                try {
+                    return decode(output)
+                } finally {
+                    output.close()
+                }
+            } finally {
+                input.close()
+            }
+        }
     }
 
     fun recognize(images: List<Bitmap>): List<RecognitionResult> {
@@ -83,20 +108,13 @@ class TextRecognizer(
 
         // Create tensor
         val shape = longArrayOf(batchSize.toLong(), 3, IMG_HEIGHT.toLong(), targetWidth.toLong())
-        val inputTensor = OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputArray), shape)
 
-        // Run inference
-        val inputs = mapOf(session.inputNames.first() to inputTensor)
-        val outputs = session.run(inputs)
-        val output = outputs[0] as OnnxTensor
-
-        // Decode results
-        val results = decodeOutput(output, batchSize, contentWidths, targetWidth)
-
-        output.close()
-        inputTensor.close()
-
-        return results
+        // Run inference + decode dengan penutupan resource terjamin
+        return runWithAutoClose(
+            { OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputArray), shape) },
+            { inputTensor -> session.run(mapOf(session.inputNames.first() to inputTensor)) },
+            { outputs -> decodeOutput(outputs[0] as OnnxTensor, batchSize, contentWidths, targetWidth) }
+        )
     }
 
     private fun preprocessImage(
