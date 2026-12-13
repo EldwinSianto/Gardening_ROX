@@ -938,8 +938,8 @@ class DailyMissionRunner(
         var stuckPanelStreak: Int
     )
 
-    // Hasil satu iterasi poll: lanjut loop, hentikan misi (false), atau Submit muncul (true).
-    private enum class SubmitIteration { CONTINUE, STOP_MISSION, SUBMIT }
+    // Hasil satu iterasi poll: tidak ada hit OCR (lanjut ke nudge), aksi ditangani (continue), hentikan misi (false), atau Submit muncul (true).
+    private enum class SubmitIteration { NONE, CONTINUE, STOP_MISSION, SUBMIT }
 
     private suspend fun waitForSubmit(missionNo: Int): Boolean {
         interactRepeats = 0
@@ -1007,6 +1007,7 @@ class DailyMissionRunner(
 
                 // 4. OCR tunggal di frame yang sama: Submit / Hand Over / Skip / Interact verb / Pathfinding.
                 when (tryHandleSubmitOcr(shot, st, missionNo)) {
+                    SubmitIteration.NONE -> Unit
                     SubmitIteration.CONTINUE -> continue
                     SubmitIteration.STOP_MISSION -> return false
                     SubmitIteration.SUBMIT -> return true
@@ -1085,7 +1086,7 @@ class DailyMissionRunner(
     ): SubmitIteration {
         val hit = findSubmitOrHandOver(shot) ?: run {
             st.stuckPanelStreak = 0
-            return SubmitIteration.CONTINUE
+            return SubmitIteration.NONE
         }
         if (hit.first != "stuck_panel") st.stuckPanelStreak = 0
         if (hit.first == "stuck_panel") {
