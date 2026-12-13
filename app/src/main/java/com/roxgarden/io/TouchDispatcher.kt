@@ -11,7 +11,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import com.roxgarden.TapTracker
+import com.roxgarden.core.TapTracker
 
 /**
  * Ekstraksi murni dari GardenService (baris 1250-1282 & 3372-3456):

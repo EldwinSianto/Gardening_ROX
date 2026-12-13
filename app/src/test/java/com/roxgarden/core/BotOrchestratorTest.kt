@@ -1,10 +1,15 @@
-package com.roxgarden
+package com.roxgarden.core
 
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.roxgarden.CarnivalScanner
+import com.roxgarden.CarnivalSnapshot
+import com.roxgarden.CarnivalTaskId
+import com.roxgarden.CarnivalTaskStatus
+import com.roxgarden.HudTopLeftReading
 
 class BotOrchestratorTest {
 

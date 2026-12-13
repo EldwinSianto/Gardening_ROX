@@ -17,6 +17,7 @@ import android.widget.LinearLayout
 import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import com.roxgarden.core.BotConfig
 
 class MainActivity : AppCompatActivity() {
 

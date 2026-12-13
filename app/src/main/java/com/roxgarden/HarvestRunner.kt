@@ -13,6 +13,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.roxgarden.captcha.CaptchaSolver
+import com.roxgarden.core.BotConfig
+import com.roxgarden.core.BotOrchestrator
+import com.roxgarden.core.PerfStats
+import com.roxgarden.core.UiScreenGraph
 
 /**
  * Ekstraksi dari GardenService: siklus utama panen (`gardenLoop`), fast-path orb + audit async,

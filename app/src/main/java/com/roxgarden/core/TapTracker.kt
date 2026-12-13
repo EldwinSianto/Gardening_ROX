@@ -1,4 +1,4 @@
-package com.roxgarden
+package com.roxgarden.core
 
 import android.content.Context
 import android.util.Log

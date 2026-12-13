@@ -1,4 +1,4 @@
-package com.roxgarden
+package com.roxgarden.core
 
 import android.graphics.Bitmap
 import java.util.ArrayDeque

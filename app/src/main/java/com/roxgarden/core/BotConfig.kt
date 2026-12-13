@@ -1,8 +1,9 @@
-package com.roxgarden
+package com.roxgarden.core
 
 import android.content.Context
 import java.util.Calendar
 import java.util.Locale
+import com.roxgarden.MainActivity
 
 /**
  * Pengaturan terpusat untuk mode Full-Auto 24/7.

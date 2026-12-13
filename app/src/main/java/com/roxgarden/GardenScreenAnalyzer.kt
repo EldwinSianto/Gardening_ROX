@@ -9,6 +9,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import com.roxgarden.ui.DebugOverlayManager
+import com.roxgarden.core.PerfStats
+import com.roxgarden.core.ScreenId
+import com.roxgarden.core.UiScreenGraph
 
 /**
  * Ekstraksi dari GardenService: analisis status layar panen (OCR area gardening, pita tengah,

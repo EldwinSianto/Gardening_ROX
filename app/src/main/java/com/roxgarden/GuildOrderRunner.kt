@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.util.Log
 import com.roxgarden.ocr.OcrProcessor
 import kotlinx.coroutines.delay
+import com.roxgarden.core.ScreenId
+import com.roxgarden.core.UiScreenGraph
 
 /**
  * Otomasi tugas harian **Guild Orders** lewat panel Carnival.

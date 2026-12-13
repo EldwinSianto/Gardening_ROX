@@ -48,6 +48,12 @@ import com.roxgarden.ui.BotHud
 import com.roxgarden.ui.DebugOverlayManager
 import com.roxgarden.ui.FloatingControlManager
 import com.roxgarden.captcha.CaptchaSolver
+import com.roxgarden.core.BotConfig
+import com.roxgarden.core.BotDecision
+import com.roxgarden.core.BotOrchestrator
+import com.roxgarden.core.BotPhase
+import com.roxgarden.core.PerfStats
+import com.roxgarden.core.TapTracker
 
 class GardenService : AccessibilityService() {
 

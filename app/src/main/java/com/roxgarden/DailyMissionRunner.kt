@@ -6,6 +6,7 @@ import com.roxgarden.ocr.OcrProcessor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import com.roxgarden.core.UiScreenGraph
 
 /**
  * Otomasi misi harian Mission Board (Carnival) — subsistem KEDUA di samping gardening.

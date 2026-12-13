@@ -28,7 +28,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import com.roxgarden.ui.BotHud
-import com.roxgarden.PerfStats
+import com.roxgarden.core.PerfStats
 
 /**
  * Ekstraksi dari GardenService: seluruh jalur capture layar (persistent root shell screencap
