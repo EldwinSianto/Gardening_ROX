@@ -47,6 +47,7 @@ import com.roxgarden.io.TouchDispatcher
 import com.roxgarden.ui.BotHud
 import com.roxgarden.ui.DebugOverlayManager
 import com.roxgarden.ui.FloatingControlManager
+import com.roxgarden.captcha.CaptchaSolver
 
 class GardenService : AccessibilityService() {
 

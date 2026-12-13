@@ -1,4 +1,4 @@
-package com.roxgarden
+package com.roxgarden.captcha
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -18,6 +18,7 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import com.roxgarden.MainActivity
 
 /**
  * Ekstraksi dari GardenService: deteksi CAPTCHA (template Confirm self-learning + OCR region
