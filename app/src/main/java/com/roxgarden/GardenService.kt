@@ -212,7 +212,7 @@ class GardenService : AccessibilityService() {
             capture = { captureScreen() },
             tap = { x, y -> performTap(x, y, "Weather") },
             swipe = { x1, y1, x2, y2, dur -> performSwipe(x1, y1, x2, y2, dur) },
-            regionPx = { id, bmp -> regionPx(id, bmp) },
+            regionPx = { id, bmp -> screenAnalyzer.regionPx(id, bmp) },
             loadAsset = { path ->
                 try { android.graphics.BitmapFactory.decodeStream(assets.open(path)) }
                 catch (_: Throwable) { null }
@@ -238,7 +238,7 @@ class GardenService : AccessibilityService() {
             },
             tapFrac = { fx, fy -> performTap(fx * screenWidth, fy * screenHeight, "CityNav:frac") },
             swipe = { x1, y1, x2, y2, dur -> performSwipe(x1, y1, x2, y2, dur) },
-            regionPx = { id, bmp -> regionPx(id, bmp) },
+            regionPx = { id, bmp -> screenAnalyzer.regionPx(id, bmp) },
             back = { performGlobalAction(GLOBAL_ACTION_BACK) },
             saveGridOrders = { raw ->
                 getSharedPreferences("plant_grid_order", MODE_PRIVATE).edit()
@@ -526,8 +526,8 @@ class GardenService : AccessibilityService() {
             },
             scanCarnival = { force -> carnivalScanner.scan(force) },
             isOdinBurnInCooldown = { System.currentTimeMillis() < odinBurnCooldownUntilMs },
-            isInGardenWindow = { shouldGardenNow() },
-            millisUntilNextGardenWindow = { millisUntilNextWindow() },
+            isInGardenWindow = { screenAnalyzer.shouldGardenNow() },
+            millisUntilNextGardenWindow = { screenAnalyzer.millisUntilNextWindow() },
             isHuntInCooldown = { System.currentTimeMillis() < huntCooldownUntilMs },
             isGuildOrdersInCooldown = { System.currentTimeMillis() < guildOrderCooldownUntilMs },
             isDailyMissionInCooldown = { System.currentTimeMillis() < dailyMissionCooldownUntilMs },
@@ -562,10 +562,10 @@ class GardenService : AccessibilityService() {
             getCaptchaStatusHint = { captchaStatusHint },
             captureScreen = { captureScreen() },
             performTap = { x, y, src -> performTap(x, y, src) },
-            regionPx = { id, bmp -> regionPx(id, bmp) },
-            ocrRegion = { proc, bmp, id -> ocrRegion(proc, bmp, id) },
-            ocrGardeningArea = { proc, bmp -> ocrGardeningArea(proc, bmp) },
-            findTemplateNear = { s, t, c, r, th, lbl -> findTemplateNear(s, t, c, r, th, lbl) },
+            regionPx = { id, bmp -> screenAnalyzer.regionPx(id, bmp) },
+            ocrRegion = { proc, bmp, id -> screenAnalyzer.ocrRegion(proc, bmp, id) },
+            ocrGardeningArea = { proc, bmp -> screenAnalyzer.ocrGardeningArea(proc, bmp) },
+            findTemplateNear = { s, t, c, r, th, lbl -> screenAnalyzer.findTemplateNear(s, t, c, r, th, lbl) },
             onInterceptTriggered = {
                 loopGeneration++
                 gardenAuxJob?.cancel()
@@ -693,114 +693,13 @@ class GardenService : AccessibilityService() {
                 val decision = orchestrator.decide(isAlreadyAtGarden, lastReadStamina, lastReadStaminaMax)
                 if (!isRunning) return@launch
                 when (decision) {
-                    is BotDecision.BurnOdin -> {
-                        atMonsterSpot = false
-                        odinDrainPending = decision.odin >= BotConfig.load(this@GardenService).odinHighThreshold
-                        hud("🔥 isi stamina (${decision.stamCur}/${decision.stamMax}) via Odin")
-                        gardenPaused = false
-                        handler.post {
-                            if (isRunning) {
-                                startOdinBurn(
-                                    staminaDeficit = decision.deficit,
-                                    monsterSlotIndex = decision.monsterSlotIndex
-                                )
-                            }
-                        }
-                    }
-                    is BotDecision.RunDailyMission -> {
-                        atMonsterSpot = false
-                        try { odinManager.ensureAutoFightOff() } catch (_: Throwable) {}
-                        orchestrator.setPhase(BotPhase.DAILY_MISSION)
-                        gardenPaused = false
-                        handler.post {
-                            if (isRunning) startDailyMission(decision.remaining)
-                        }
-                    }
-                    is BotDecision.RunGuildOrders -> {
-                        atMonsterSpot = false
-                        try { odinManager.ensureAutoFightOff() } catch (_: Throwable) {}
-                        orchestrator.setPhase(BotPhase.GUILD_ORDERS)
-                        gardenPaused = false
-                        handler.post {
-                            if (isRunning) startGuildOrders(decision.remaining)
-                        }
-                    }
-                    is BotDecision.HuntMonster -> {
-                        gardenPaused = false
-                        handler.post {
-                            if (isRunning) {
-                                startHuntMonster(
-                                    reason = decision.reason,
-                                    durationMs = decision.durationMs,
-                                    monsterSlotIndex = decision.monsterSlotIndex,
-                                    waitForGardenWindow = decision.waitForGardenWindow
-                                )
-                            }
-                        }
-                    }
-                    is BotDecision.StartGardening -> {
-                        atMonsterSpot = false
-                        odinDrainPending = decision.highOdin
-                        orchestrator.setPhase(BotPhase.GARDENING)
-                        var navOk = true
-                        if (decision.needsNavigate && isRunning) {
-                            navOk = false
-                            try {
-                                odinManager.ensureAutoFightOff()
-                                currentCity = null
-                                currentPlantId = null
-                                reloadPlantSelection()
-                                if (weatherScanner.shouldScan() && isRunning) {
-                                    hud("🌦 scan cuaca dulu...")
-                                    weatherScanner.scan()
-                                }
-                                for (navTry in 1..2) {
-                                    if (!isRunning) break
-                                    navOk = planAndNavigate(allowFallback = true)
-                                    if (navOk) break
-                                    if (navTry < 2 && isRunning) {
-                                        Log.w(TAG, "navigasi ke kebun gagal (percobaan $navTry/2) -> tutup panel & coba lagi")
-                                        try { cityNavigator.closePanels() } catch (_: Throwable) {}
-                                        kotlinx.coroutines.delay(3000)
-                                    }
-                                }
-                            } catch (t: Throwable) {
-                                Log.w(TAG, "navigasi ke kebun gagal: ${t.message}")
-                                navOk = false
-                            }
-                        }
-                        if (decision.needsNavigate && !navOk && isRunning) {
-                            // Jangan pernah jalankan gardenLoop di map monster kalau navigasi gagal.
-                            orchestrator.setPhase(BotPhase.IDLE_WAIT)
-                            hud("⚠ gagal ke kebun, ulang 30d")
-                            gardenPaused = false
-                            val wake = Runnable {
-                                if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden = false)
-                            }
-                            idleWakeupRunnable = wake
-                            handler.postDelayed(wake, 30_000L)
-                            return@launch
-                        }
-                        if (isRunning) {
-                            markGardenActivity()
-                            gardenPaused = false
-                            handler.post {
-                                if (isRunning) handler.postDelayed(gardenLoop, 2000)
-                            }
-                        } else {
-                            gardenPaused = false
-                        }
-                    }
-                    is BotDecision.IdleWait -> {
-                        orchestrator.setPhase(BotPhase.IDLE_WAIT)
-                        hud("⏳ ${decision.reason} (${decision.waitMs / 1000}s)")
-                        gardenPaused = false
-                        val wake = Runnable {
-                            if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden)
-                        }
-                        idleWakeupRunnable = wake
-                        handler.postDelayed(wake, decision.waitMs)
-                    }
+                    is BotDecision.BurnOdin -> executeBurnOdinDecision(decision)
+                    is BotDecision.RunDailyMission -> executeDailyMissionDecision(decision)
+                    is BotDecision.RunGuildOrders -> executeGuildOrdersDecision(decision)
+                    is BotDecision.HuntMonster -> executeHuntDecision(decision)
+                    is BotDecision.StartGardening ->
+                        if (executeGardeningDecision(decision)) return@launch
+                    is BotDecision.IdleWait -> executeIdleWaitDecision(decision, isAlreadyAtGarden)
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
                 gardenPaused = false
@@ -815,6 +714,127 @@ class GardenService : AccessibilityService() {
                 floatingControl?.refreshState()
             }
         }
+    }
+
+    private suspend fun executeBurnOdinDecision(decision: BotDecision.BurnOdin) {
+        atMonsterSpot = false
+        odinDrainPending = decision.odin >= BotConfig.load(this@GardenService).odinHighThreshold
+        hud("🔥 isi stamina (${decision.stamCur}/${decision.stamMax}) via Odin")
+        gardenPaused = false
+        handler.post {
+            if (isRunning) {
+                startOdinBurn(
+                    staminaDeficit = decision.deficit,
+                    monsterSlotIndex = decision.monsterSlotIndex
+                )
+            }
+        }
+    }
+
+    private suspend fun executeDailyMissionDecision(decision: BotDecision.RunDailyMission) {
+        atMonsterSpot = false
+        try { odinManager.ensureAutoFightOff() } catch (_: Throwable) {}
+        orchestrator.setPhase(BotPhase.DAILY_MISSION)
+        gardenPaused = false
+        handler.post {
+            if (isRunning) startDailyMission(decision.remaining)
+        }
+    }
+
+    private suspend fun executeGuildOrdersDecision(decision: BotDecision.RunGuildOrders) {
+        atMonsterSpot = false
+        try { odinManager.ensureAutoFightOff() } catch (_: Throwable) {}
+        orchestrator.setPhase(BotPhase.GUILD_ORDERS)
+        gardenPaused = false
+        handler.post {
+            if (isRunning) startGuildOrders(decision.remaining)
+        }
+    }
+
+    private suspend fun executeHuntDecision(decision: BotDecision.HuntMonster) {
+        gardenPaused = false
+        handler.post {
+            if (isRunning) {
+                startHuntMonster(
+                    reason = decision.reason,
+                    durationMs = decision.durationMs,
+                    monsterSlotIndex = decision.monsterSlotIndex,
+                    waitForGardenWindow = decision.waitForGardenWindow
+                )
+            }
+        }
+    }
+
+    /** Return true bila alur berhenti di sini (navigasi gagal -> idle wait), false bila lanjut ke gardenLoop. */
+    private suspend fun executeGardeningDecision(decision: BotDecision.StartGardening): Boolean {
+        atMonsterSpot = false
+        odinDrainPending = decision.highOdin
+        orchestrator.setPhase(BotPhase.GARDENING)
+        val navOk = navigateToGardenIfNeeded(decision)
+        if (decision.needsNavigate && !navOk && isRunning) {
+            // Jangan pernah jalankan gardenLoop di map monster kalau navigasi gagal.
+            orchestrator.setPhase(BotPhase.IDLE_WAIT)
+            hud("⚠ gagal ke kebun, ulang 30d")
+            gardenPaused = false
+            val wake = Runnable {
+                if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden = false)
+            }
+            idleWakeupRunnable = wake
+            handler.postDelayed(wake, 30_000L)
+            return true
+        }
+        if (isRunning) {
+            markGardenActivity()
+            gardenPaused = false
+            handler.post {
+                if (isRunning) handler.postDelayed(gardenLoop, 2000)
+            }
+        } else {
+            gardenPaused = false
+        }
+        return false
+    }
+
+    private suspend fun navigateToGardenIfNeeded(decision: BotDecision.StartGardening): Boolean {
+        var navOk = true
+        if (decision.needsNavigate && isRunning) {
+            navOk = false
+            try {
+                odinManager.ensureAutoFightOff()
+                currentCity = null
+                currentPlantId = null
+                reloadPlantSelection()
+                if (weatherScanner.shouldScan() && isRunning) {
+                    hud("🌦 scan cuaca dulu...")
+                    weatherScanner.scan()
+                }
+                for (navTry in 1..2) {
+                    if (!isRunning) break
+                    navOk = planAndNavigate(allowFallback = true)
+                    if (navOk) break
+                    if (navTry < 2 && isRunning) {
+                        Log.w(TAG, "navigasi ke kebun gagal (percobaan $navTry/2) -> tutup panel & coba lagi")
+                        try { cityNavigator.closePanels() } catch (_: Throwable) {}
+                        kotlinx.coroutines.delay(3000)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "navigasi ke kebun gagal: ${t.message}")
+                navOk = false
+            }
+        }
+        return navOk
+    }
+
+    private suspend fun executeIdleWaitDecision(decision: BotDecision.IdleWait, isAlreadyAtGarden: Boolean) {
+        orchestrator.setPhase(BotPhase.IDLE_WAIT)
+        hud("⏳ ${decision.reason} (${decision.waitMs / 1000}s)")
+        gardenPaused = false
+        val wake = Runnable {
+            if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden)
+        }
+        idleWakeupRunnable = wake
+        handler.postDelayed(wake, decision.waitMs)
     }
 
     private fun startHuntMonster(
@@ -841,7 +861,7 @@ class GardenService : AccessibilityService() {
                     shouldStop = {
                         !isRunning || orchestrator.hasDayRolledOver() ||
                             (waitForGardenWindow &&
-                                (shouldGardenNow() || millisUntilNextWindow() <= BotOrchestrator.HUNT_RETURN_LEAD_MS))
+                                (screenAnalyzer.shouldGardenNow() || screenAnalyzer.millisUntilNextWindow() <= BotOrchestrator.HUNT_RETURN_LEAD_MS))
                     }
                 )
             } catch (_: kotlinx.coroutines.CancellationException) {
@@ -1545,8 +1565,8 @@ class GardenService : AccessibilityService() {
                     captureVariance = captureVariance,
                     ocrReady = ocrReadyForReport,
                     ocrText = ocrText,
-                    mode = currentMode().toString(),
-                    inGardeningWindow = shouldGardenNow(),
+                    mode = screenAnalyzer.currentMode().toString(),
+                    inGardeningWindow = screenAnalyzer.shouldGardenNow(),
                     phaseBadge = orchestrator.phase.badge,
                     configSummary = BotConfig.summary(BotConfig.load(this@GardenService)),
                     carnivalSummary = carnivalScanner.lastSummary(),
@@ -1628,7 +1648,7 @@ class GardenService : AccessibilityService() {
             ocrProcessorProvider = { ocrProcessor },
             debugOverlayProvider = { debugOverlay },
             odinManagerProvider = { odinManager },
-            looksLikeCaptcha = { t -> looksLikeCaptcha(t) },
+            looksLikeCaptcha = { t -> captchaSolver.looksLikeCaptchaText(t) },
             onCaptchaStatusHint = { h -> captchaStatusHint = h },
             onInvalidateRootDisplay = { screenCapturer.invalidateRootDisplay() },
             getNoopTapStreak = { harvestRunner.noopTapStreak },
@@ -1642,15 +1662,6 @@ class GardenService : AccessibilityService() {
         )
     }
 
-    private fun regionPx(id: String, bitmap: Bitmap): IntArray? = screenAnalyzer.regionPx(id, bitmap)
-    private fun currentMode(): GardeningMode = screenAnalyzer.currentMode()
-    private fun shouldGardenNow(): Boolean = screenAnalyzer.shouldGardenNow()
-    private fun millisUntilNextWindow(): Long = screenAnalyzer.millisUntilNextWindow()
-    private fun ocrRegion(processor: OcrProcessor, bitmap: Bitmap, regionId: String): String = screenAnalyzer.ocrRegion(processor, bitmap, regionId)
-    private fun ocrGardeningArea(processor: OcrProcessor, bitmap: Bitmap): String = screenAnalyzer.ocrGardeningArea(processor, bitmap)
-    private fun findTemplateNear(screen: Bitmap, tmpl: Bitmap, center: Pair<Float, Float>, margin: Int, threshold: Double, tag: String): Pair<Float, Float>? =
-        screenAnalyzer.findTemplateNear(screen, tmpl, center, margin, threshold, tag)
-    private fun looksLikeCaptcha(text: String): Boolean = captchaSolver.looksLikeCaptchaText(text)
     private fun performTap(x: Float, y: Float, source: String = "unknown") =
         touchDispatcher.performTap(x, y, source)
 
