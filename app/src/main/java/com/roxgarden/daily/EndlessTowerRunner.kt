@@ -106,9 +106,10 @@ class EndlessTowerRunner(
         private const val NPC_SUNDRIES_Y = 0.604f       // 435 / 720
         private const val NPC_MERCHANT_Y = 0.701f       // 505 / 720
 
-        // Floor picker & Auto-Party
+        // Floor picker & Auto-Party (slot 1, 21, 41, 61)
         private const val FLOOR_1_BTN_X = 0.870f       // 1113 / 1280
         private const val FLOOR_1_BTN_Y = 0.264f       // 190 / 720
+        private val FLOOR_PICKER_YS = floatArrayOf(0.264f, 0.396f, 0.528f, 0.660f)
         private const val PARTY_CONFIRM_X = 0.500f     // 640 / 1280
         private const val PARTY_CONFIRM_Y = 0.644f     // 464 / 720
         private const val PARTY_CLOSE_X = 0.954f       // 1221 / 1280
@@ -231,6 +232,26 @@ class EndlessTowerRunner(
             return null
         }
 
+        /** Cek apakah panel Carnival benar-benar terbuka (jangan pakai 'endlesstower' tunggal karena ada label batu di Byalan Island). */
+        internal fun isCarnivalPanelOpen(texts: List<OcrTextHit>): Boolean {
+            val keys = texts.map { norm(it.text) }
+            return keys.any {
+                it.contains("missionboard") ||
+                    it.contains("guildorders") ||
+                    it.contains("cocmission") ||
+                    it.contains("infiniteshowdown") ||
+                    it.contains("oblivionrealm")
+            }
+        }
+
+        /** Cek apakah dialog konfirmasi Butterfly Wing tampil (jangan cocokkan kata 'teleport' bebas seperti Self-Teleport). */
+        internal fun isButterflyWingDialogVisible(texts: List<OcrTextHit>): Boolean {
+            val keys = texts.map { norm(it.text) }
+            val hasButterfly = keys.any { it.contains("butterflywing") || it.contains("butterfly") }
+            val hasConfirm = keys.any { it == "confirm" || it.contains("confirm") }
+            return hasButterfly && hasConfirm
+        }
+
         /** Klasifikasikan tipe ruangan/event dari seluruh teks OCR di layar saat ini. */
         internal fun classifyRoom(texts: List<OcrTextHit>): EtRoomType {
             val allNorm = texts.map { norm(it.text) }
@@ -290,6 +311,34 @@ class EndlessTowerRunner(
                 .let { if (it >= 0) return it }
             rows.indexOfFirst { it.contains("regen") || it.contains("maxhp") }.let { if (it >= 0) return it }
             return 0
+        }
+
+        /**
+         * Cari lingkaran lantai tertinggi yang sudah terbuka (angka biru cerah) pada panel
+         * `"Please select starting floor."` (slot 1, 21, 41, 61). Fallback ke Lantai 1.
+         */
+        internal fun findHighestUnlockedFloorY(bmp: Bitmap): Float {
+            val w = bmp.width
+            val h = bmp.height
+            if (w < 64 || h < 64) return FLOOR_1_BTN_Y
+            val cx = (w * FLOOR_1_BTN_X).toInt()
+            val halfW = (w * 0.025f).toInt().coerceAtLeast(8)
+            val halfH = (h * 0.032f).toInt().coerceAtLeast(8)
+            var bestY = FLOOR_1_BTN_Y
+            for (yFrac in FLOOR_PICKER_YS) {
+                val cy = (h * yFrac).toInt()
+                var blueCnt = 0
+                for (y in (cy - halfH).coerceAtLeast(0) until (cy + halfH).coerceAtMost(h) step 2) {
+                    for (x in (cx - halfW).coerceAtLeast(0) until (cx + halfW).coerceAtMost(w) step 2) {
+                        val px = bmp.getPixel(x, y)
+                        val r = Color.red(px)
+                        val b = Color.blue(px)
+                        if (b >= 145 && (b - r) >= 45) blueCnt++
+                    }
+                }
+                if (blueCnt >= 10) bestY = yFrac
+            }
+            return bestY
         }
 
         /** Hitung berapa stack `Angeling's Blessing` (20 koin/stack) yang bisa dibeli. */
@@ -699,34 +748,77 @@ class EndlessTowerRunner(
 
     private suspend fun navigateAndEnterTower(autoBuyKey: Boolean): Boolean {
         closePanels()
-        for (attempt in 1..2) {
-            if (!isRunning()) return false
-            hud("🗼 buka Carnival -> Endless Tower ($attempt/2)")
-            if (!openCarnivalAndTapEndlessTower()) {
-                closePanels()
-                delay(1500)
-                continue
-            }
-            // Cek dialog Butterfly Wing jika di luar Byalan Island
+        // Jika sudah berdiri di Byalan Island (di sebelah batu Endless Stone), langsung tap batunya dulu
+        val preHits = runOcrHits()
+        val alreadyOnByalan = preHits.any { it.cxFrac >= 0.80f && it.cyFrac <= 0.12f && norm(it.text).contains("byalan") }
+        val alreadyAtStoneDialog = preHits.any {
+            norm(it.text).contains("endlessstone") || norm(it.text).contains("checkprogress") ||
+                norm(it.text).contains("pleaseselectstartingfloor")
+        }
+        if (alreadyOnByalan && !alreadyAtStoneDialog) {
+            Log.d(TAG, "Sudah di Byalan Island -> coba tap Endless Stone langsung")
+            tap(0.545f, 0.480f)
             delay(1500)
-            val hits = runOcrHits()
-            if (hits.any { norm(it.text).contains("butterfly") || norm(it.text).contains("teleport") }) {
-                tap(BW_CONFIRM_X, BW_CONFIRM_Y)
-                hud("🗼 teleport ke Byalan Island...")
-                delay(6000)
-                continue
-            }
-            break
         }
 
-        // Tunggu tiba di NPC Endless Stone (maks 25 detik)
+        val afterDirectHits = runOcrHits()
+        val readyAtStoneOrPicker = afterDirectHits.any {
+            norm(it.text).contains("endlessstone") ||
+                norm(it.text).contains("checkprogress") ||
+                norm(it.text).contains("pleaseselectstartingfloor")
+        }
+
+        if (!readyAtStoneOrPicker) {
+            for (attempt in 1..2) {
+                if (!isRunning()) return false
+                hud("🗼 buka Carnival -> Endless Tower ($attempt/2)")
+                if (!openCarnivalAndTapEndlessTower()) {
+                    closePanels()
+                    delay(1500)
+                    continue
+                }
+                // Cek dialog Butterfly Wing jika di luar Byalan Island
+                delay(1500)
+                val hits = runOcrHits()
+                if (isButterflyWingDialogVisible(hits)) {
+                    val confirm = hits.firstOrNull { norm(it.text).contains("confirm") && it.cyFrac in 0.55f..0.78f }
+                    tap(confirm?.cxFrac ?: BW_CONFIRM_X, confirm?.cyFrac ?: BW_CONFIRM_Y)
+                    hud("🗼 teleport ke Byalan Island...")
+                    delay(6000)
+                    continue
+                }
+                break
+            }
+        }
+
+        // Tunggu tiba di dialog NPC Endless Stone atau Floor Picker (maks 25 detik)
         val deadline = System.currentTimeMillis() + 25_000L
         var atStone = false
+        var atFloorPicker = false
+        var tappedStoneFallback = false
         while (isRunning() && System.currentTimeMillis() < deadline) {
             val hits = runOcrHits()
-            if (hits.any { norm(it.text).contains("endlessstone") || norm(it.text).contains("checkprogress") }) {
+            if (hits.any { norm(it.text).contains("pleaseselectstartingfloor") }) {
+                atFloorPicker = true
                 atStone = true
                 break
+            }
+            if (hits.any {
+                    norm(it.text).contains("endlessstone") ||
+                        norm(it.text).contains("checkprogress") ||
+                        (norm(it.text) == "enter" && it.cxFrac >= 0.75f)
+                }) {
+                atStone = true
+                break
+            }
+            // Jika karakter sudah di Byalan Island tepat di depan batu tapi dialog belum terbuka, tap batu sekali
+            if (!tappedStoneFallback && deadline - System.currentTimeMillis() < 17_000L) {
+                val onByalan = hits.any { it.cxFrac >= 0.80f && it.cyFrac <= 0.12f && norm(it.text).contains("byalan") }
+                if (onByalan) {
+                    Log.d(TAG, "Sudah di Byalan Island -> tap batu Endless Stone langsung")
+                    tap(0.545f, 0.480f)
+                    tappedStoneFallback = true
+                }
             }
             delay(1800)
         }
@@ -735,10 +827,16 @@ class EndlessTowerRunner(
             return false
         }
 
-        // Tap Enter -> pilih lantai awal -> tangani Auto-Party modal
-        tap(NPC_BTN_X, NPC_ENTER_Y)
-        delay(1200)
-        tap(FLOOR_1_BTN_X, FLOOR_1_BTN_Y)
+        // Tap Enter (kecuali sudah di Floor Picker) -> pilih lantai tertinggi yang terbuka -> tangani Auto-Party modal
+        if (!atFloorPicker) {
+            tap(NPC_BTN_X, NPC_ENTER_Y)
+            delay(1200)
+        }
+        val pickerBmp = capture()
+        val chosenFloorY = pickerBmp?.let { findHighestUnlockedFloorY(it) } ?: FLOOR_1_BTN_Y
+        pickerBmp?.recycle()
+        Log.d(TAG, "Pilih starting floor di y=$chosenFloorY")
+        tap(FLOOR_1_BTN_X, chosenFloorY)
         delay(1200)
 
         var hits = runOcrHits()
@@ -747,7 +845,7 @@ class EndlessTowerRunner(
             delay(1200)
             tap(PARTY_CLOSE_X, PARTY_CLOSE_Y)
             delay(1000)
-            tap(FLOOR_1_BTN_X, FLOOR_1_BTN_Y)
+            tap(FLOOR_1_BTN_X, chosenFloorY)
             delay(1500)
             hits = runOcrHits()
         }
@@ -761,10 +859,10 @@ class EndlessTowerRunner(
             }
             hud("🗼 beli 1 Tower Key (50k Zeny)...")
             if (!buyTowerKeyFromSundries()) return false
-            // Kembali tap Endless Stone -> Enter -> Floor 1
+            // Kembali tap Endless Stone -> Enter -> starting floor
             tap(NPC_BTN_X, NPC_ENTER_Y)
             delay(1200)
-            tap(FLOOR_1_BTN_X, FLOOR_1_BTN_Y)
+            tap(FLOOR_1_BTN_X, chosenFloorY)
             delay(2000)
         }
 
@@ -802,15 +900,24 @@ class EndlessTowerRunner(
 
     private suspend fun openCarnivalAndTapEndlessTower(): Boolean {
         // Pastikan toolbar kanan-atas terbuka lalu tap Carnival
-        tap(CARNIVAL_X, CARNIVAL_Y)
-        delay(1500)
         var hits = runOcrHits()
-        if (!hits.any { norm(it.text).contains("carnival") || norm(it.text).contains("endlesstower") }) {
-            tap(TOOLBAR_TOGGLE_X, TOOLBAR_TOGGLE_Y)
-            delay(900)
-            tap(CARNIVAL_X, CARNIVAL_Y)
+        if (!isCarnivalPanelOpen(hits)) {
+            val carnivalIcon = hits.firstOrNull {
+                it.cxFrac in 0.55f..0.82f && it.cyFrac <= 0.16f && norm(it.text) == "carnival"
+            }
+            if (carnivalIcon != null) {
+                tap(carnivalIcon.cxFrac, (carnivalIcon.cyFrac - 0.025f).coerceAtLeast(0.03f))
+            } else {
+                tap(TOOLBAR_TOGGLE_X, TOOLBAR_TOGGLE_Y)
+                delay(900)
+                tap(CARNIVAL_X, CARNIVAL_Y)
+            }
             delay(1500)
             hits = runOcrHits()
+        }
+        if (!isCarnivalPanelOpen(hits)) {
+            Log.w(TAG, "Panel Carnival gagal terbuka")
+            return false
         }
         val etHit = hits.firstOrNull { norm(it.text).contains("endlesstower") }
         if (etHit != null) {
@@ -819,7 +926,9 @@ class EndlessTowerRunner(
             tap(ET_CARNIVAL_X, ET_CARNIVAL_Y)
         }
         delay(1200)
-        tap(GO_NOW_X, GO_NOW_Y)
+        val popupHits = runOcrHits()
+        val goNow = popupHits.firstOrNull { norm(it.text).contains("gonow") }
+        tap(goNow?.cxFrac ?: GO_NOW_X, goNow?.cyFrac ?: GO_NOW_Y)
         return true
     }
 

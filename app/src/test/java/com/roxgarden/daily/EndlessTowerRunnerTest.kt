@@ -161,4 +161,28 @@ class EndlessTowerRunnerTest {
         assertTrue(swMove!!.endX < swMove.startX)
         assertTrue(swMove.endY > swMove.startY)
     }
+
+    @Test
+    fun isButterflyWingDialogVisible_ignoresSelfTeleportGroundLabel() {
+        val groundLabels = listOf(
+            OcrTextHit("Byalan Island", 0.90f, 0.04f),
+            OcrTextHit("Endless Tower", 0.56f, 0.38f),
+            OcrTextHit("Sea Teleport", 0.70f, 0.41f),
+            OcrTextHit("Carnival", 0.70f, 0.09f)
+        )
+        assertFalse(EndlessTowerRunner.isButterflyWingDialogVisible(groundLabels))
+        assertFalse(EndlessTowerRunner.isCarnivalPanelOpen(groundLabels))
+
+        val carnivalPanel = listOf(
+            OcrTextHit("Endless Tower", 0.36f, 0.43f),
+            OcrTextHit("Mission Board", 0.50f, 0.75f)
+        )
+        assertTrue(EndlessTowerRunner.isCarnivalPanelOpen(carnivalPanel))
+
+        val bwModal = listOf(
+            OcrTextHit("Use Butterfly Wing to teleport?", 0.50f, 0.45f),
+            OcrTextHit("Confirm", 0.58f, 0.67f)
+        )
+        assertTrue(EndlessTowerRunner.isButterflyWingDialogVisible(bwModal))
+    }
 }
