@@ -142,5 +142,9 @@ class TemplateSearchTest {
         check(Case("template 1x1", screen, sw, image(rnd, 1, 1, 40), 1, 1, 0, 0, sw - 1, sh - 1))
         check(Case("satu kolom", screen, sw, image(rnd, 10, 10, 40), 10, 10, 7, 0, 7, sh - 10))
         check(Case("satu baris", screen, sw, image(rnd, 10, 10, 40), 10, 10, 0, 5, sw - 10, 5))
+        // Tanpa kandidat: pemanggil mengandalkan bestDx = -1 sebagai tanda "tidak ada".
+        val none = Case("tanpa kandidat", screen, sw, image(rnd, 10, 10, 40), 10, 10, 20, 5, 19, 5)
+        check(none)
+        assertEquals(-1, oracle(none).second)
     }
 }
