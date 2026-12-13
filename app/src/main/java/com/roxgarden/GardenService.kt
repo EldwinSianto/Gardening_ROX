@@ -1247,27 +1247,8 @@ class GardenService : AccessibilityService() {
     // ruang KANONIK tinggi 720: capture di-scale ke sini (screenWidth/Height = dimensi kanonik),
     // dan performTap/performSwipe memetakan koordinat kanonik balik ke resolusi asli display.
     private val CANON_H = 720
-    @Volatile private var realScreenWidth = 1280f
-    @Volatile private var realScreenHeight = 720f
-    @Volatile private var gameDisplayRotation = android.view.Surface.ROTATION_0
 
-    /** Ambil ukuran asli display game dari DisplayManager — dipakai sebelum capture pertama
-     *  dan untuk jalur MediaProjection (bitmap mirror-nya bukan ukuran display asli). */
-    private fun updateRealDisplaySize() {
-        try {
-            val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
-            val d = dm.getDisplay(gameDisplayId) ?: return
-            val p = android.graphics.Point()
-            @Suppress("DEPRECATION") d.getRealSize(p)
-            gameDisplayRotation = d.rotation
-            if (p.x > 0 && p.y > 0) {
-                realScreenWidth = p.x.toFloat(); realScreenHeight = p.y.toFloat()
-                Log.d(TAG, "display game: ${p.x}×${p.y} rot=$gameDisplayRotation (kanonik ${screenWidth}×${screenHeight})")
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "updateRealDisplaySize error: ${t.message}")
-        }
-    }
+    private fun updateRealDisplaySize() = touchDispatcher.updateRealDisplaySize()
 
     // ── HUD STATUS LIVE & FLOATING POPUP (gaya Macrorify) ──────────────────
     @Volatile private var botHud: BotHud? = null
@@ -1276,10 +1257,24 @@ class GardenService : AccessibilityService() {
     @Volatile private var lastHudText = ""
     private val tapTracker by lazy { TapTracker(this) }
     private val rootTouch = RootTouchInjector()
-    private val gestureLock = Any()
-    @Volatile private var lastA11yGestureMs = 0L
+    private val touchDispatcher by lazy {
+        TouchDispatcher(
+            context = this,
+            scope = scope,
+            handler = handler,
+            rootTouch = rootTouch,
+            tapTracker = tapTracker,
+            hasRoot = { hasRoot() },
+            gameDisplayId = { gameDisplayId },
+            screenWidth = { screenWidth },
+            screenHeight = { screenHeight },
+            lastHudText = { lastHudText },
+            onFlashTap = { fx, fy -> botHud?.flashTap(fx, fy) },
+            onHud = { text -> hud(text) },
+            dispatchGesture = { desc, cb, h -> dispatchGesture(desc, cb, h) }
+        )
+    }
     @Volatile private var silentNavFailStreak = 0
-    private val MIN_GESTURE_GAP_MS = 100L
 
     /** Update baris status HUD + log. Aman dipanggil dari thread mana pun. */
     private fun hud(text: String) {
@@ -1316,7 +1311,7 @@ class GardenService : AccessibilityService() {
 
     /** Scale capture ke tinggi kanonik 720 (aspect dipertahankan). Set dimensi real + kanonik. */
     private fun toCanonical(b: Bitmap): Bitmap {
-        realScreenWidth = b.width.toFloat(); realScreenHeight = b.height.toFloat()
+        touchDispatcher.updateFromCaptureSize(b.width, b.height)
         if (b.height == CANON_H) {
             screenWidth = b.width; screenHeight = b.height
             return b
@@ -1898,7 +1893,7 @@ class GardenService : AccessibilityService() {
 
             refreshGameDisplay()
             updateRealDisplaySize()
-            sb.appendLine("Display game: id=$gameDisplayId, asli ${realScreenWidth.toInt()}×${realScreenHeight.toInt()}")
+            sb.appendLine("Display game: id=$gameDisplayId, asli ${touchDispatcher.realScreenWidth.toInt()}×${touchDispatcher.realScreenHeight.toInt()}")
 
             val bmp = captureScreen()
             if (bmp == null) {
@@ -3369,91 +3364,11 @@ class GardenService : AccessibilityService() {
         return if (avg <= threshold) (rl + bestDx + tw / 2f) to (rt + bestDy + th / 2f) else null
     }
 
-    // Koordinat masuk dalam ruang KANONIK (tinggi 720, sama dengan bitmap capture) —
-    // dipetakan ke piksel asli display di sini. Di 1280×720 faktornya 1 (tanpa perubahan perilaku).
-    private fun toRealX(x: Float) = x * realScreenWidth / screenWidth
-    private fun toRealY(y: Float) = y * realScreenHeight / screenHeight
+    private fun performTap(x: Float, y: Float, source: String = "unknown") =
+        touchDispatcher.performTap(x, y, source)
 
-    private fun performTap(x: Float, y: Float, source: String = "unknown") {
-        // Penanda visual di HUD — koordinat kanonik → fraksi (overlay pakai fraksi layar view-nya)
-        botHud?.flashTap(x / screenWidth, y / screenHeight)
-        val rx = toRealX(x)
-        val ry = toRealY(y)
-        // Jangan pernah memblokir main thread dengan shell I/O atau Thread.sleep.
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            scope.launch(Dispatchers.IO) { executeTap(x, y, rx, ry, source) }
-        } else {
-            executeTap(x, y, rx, ry, source)
-        }
-    }
-
-    private fun executeTap(x: Float, y: Float, rx: Float, ry: Float, source: String) {
-        synchronized(gestureLock) {
-            // Opsi 2: jika root tersedia & game di display utama, injeksi langsung ke /dev/input/eventX
-            // agar bebas dari bug stuck pointer DeviceId(-1) milik Accessibility/keymap MuMu.
-            if (hasRoot() && gameDisplayId == 0 &&
-                rootTouch.tap(rx, ry, realScreenWidth, realScreenHeight, gameDisplayRotation)) {
-                tapTracker.recordTap(source, x, y, screenWidth, screenHeight, rx, ry, lastHudText, true, via = "root")
-                return
-            }
-
-            // Opsi 1 (fallback non-root / multi-display): serialisasi + jarak aman antar gesture
-            // agar bot sendiri tidak pernah menumpuk dua gesture di DeviceId(-1).
-            val waitMs = MIN_GESTURE_GAP_MS - (System.currentTimeMillis() - lastA11yGestureMs)
-            if (waitMs > 0) {
-                try { Thread.sleep(waitMs) } catch (_: InterruptedException) {}
-            }
-            val path = Path().apply { moveTo(rx, ry) }
-            val builder = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, 50))
-            if (Build.VERSION.SDK_INT >= 30) builder.setDisplayId(gameDisplayId)
-            val cb = object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    super.onCompleted(gestureDescription)
-                }
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    Log.w(TAG, "gesture tap ($source ${x.toInt()},${y.toInt()}) DIBATALKAN sistem (stuck pointer MuMu?)")
-                    tapTracker.recordCancelled(source, x, y)
-                    hud("⚠ tap diblokir sistem (restart emulator)")
-                }
-            }
-            val ok = dispatchGesture(builder.build(), cb, handler)
-            lastA11yGestureMs = System.currentTimeMillis()
-            tapTracker.recordTap(source, x, y, screenWidth, screenHeight, rx, ry, lastHudText, ok, via = "a11y")
-            if (!ok) {
-                Log.w(TAG, "dispatchGesture gagal langsung untuk ($source ${x.toInt()},${y.toInt()})")
-            }
-        }
-    }
-
-    private fun performSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
-        val rx1 = toRealX(x1); val ry1 = toRealY(y1)
-        val rx2 = toRealX(x2); val ry2 = toRealY(y2)
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            scope.launch(Dispatchers.IO) { executeSwipe(rx1, ry1, rx2, ry2, durationMs) }
-        } else {
-            executeSwipe(rx1, ry1, rx2, ry2, durationMs)
-        }
-    }
-
-    private fun executeSwipe(rx1: Float, ry1: Float, rx2: Float, ry2: Float, durationMs: Long) {
-        synchronized(gestureLock) {
-            if (hasRoot() && gameDisplayId == 0 &&
-                rootTouch.swipe(rx1, ry1, rx2, ry2, durationMs, realScreenWidth, realScreenHeight, gameDisplayRotation)) {
-                return
-            }
-            val waitMs = MIN_GESTURE_GAP_MS - (System.currentTimeMillis() - lastA11yGestureMs)
-            if (waitMs > 0) {
-                try { Thread.sleep(waitMs) } catch (_: InterruptedException) {}
-            }
-            val path = Path().apply { moveTo(rx1, ry1); lineTo(rx2, ry2) }
-            val builder = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
-            if (Build.VERSION.SDK_INT >= 30) builder.setDisplayId(gameDisplayId)
-            dispatchGesture(builder.build(), null, handler)
-            lastA11yGestureMs = System.currentTimeMillis()
-        }
-    }
+    private fun performSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) =
+        touchDispatcher.performSwipe(x1, y1, x2, y2, durationMs)
 
     // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
     // CAPTCHA HANDLER
