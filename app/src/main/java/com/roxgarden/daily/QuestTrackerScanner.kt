@@ -121,7 +121,7 @@ internal class QuestTrackerScanner(
          * membedakan satu entry dari yang lain — di situ barulah posisi dipakai, dan kunci
          * posisi sengaja dibuang tiap kali daftar digulung.
          */
-        internal fun extractEntryKey(label: String, detail: String?): String? {
+        internal fun extractEntryKey(label: String): String? {
             val n = normText(label)
             return if (n.length > 5) n else null
         }
