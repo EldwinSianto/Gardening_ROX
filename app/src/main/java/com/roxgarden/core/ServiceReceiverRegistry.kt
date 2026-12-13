@@ -25,6 +25,7 @@ internal class ServiceReceiverRegistry(
     private val context: Context,
     private val onDailyMission: (max: Int, skipNav: Boolean) -> Unit,
     private val onGuildOrder: (max: Int) -> Unit,
+    private val onCocMission: (groupId: String?, max: Int) -> Unit,
     private val onOdinTest: () -> Unit,
     private val onWeatherTest: () -> Unit,
     private val onNavTest: (plant: String?, city: String?) -> Unit,
@@ -49,6 +50,16 @@ internal class ServiceReceiverRegistry(
             syncDisplayForTestBroadcast()
             val max = intent?.getIntExtra("max", 8) ?: 8
             onGuildOrder(max)
+        }
+    }
+
+    // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.RUN_COC_MISSION [--es group CAT_HAND] [--ei max 1]
+    private val cocMissionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            syncDisplayForTestBroadcast()
+            val groupId = intent?.getStringExtra("group")
+            val max = intent?.getIntExtra("max", 10) ?: 10
+            onCocMission(groupId, max)
         }
     }
 
@@ -113,6 +124,8 @@ internal class ServiceReceiverRegistry(
         register(odinTestReceiver, ACTION_BURN_ODIN)
         // ── GUILD ORDER test trigger (removable) ──
         register(guildOrderReceiver, ACTION_RUN_GUILD_ORDER)
+        // ── COC MISSION test trigger (removable) ──
+        register(cocMissionReceiver, ACTION_RUN_COC_MISSION)
         // ───────────────────────────────────────
     }
 
@@ -124,6 +137,7 @@ internal class ServiceReceiverRegistry(
         try { context.unregisterReceiver(dailyMissionReceiver) } catch (_: Throwable) {}  // DAILY MISSION (removable)
         try { context.unregisterReceiver(odinTestReceiver) } catch (_: Throwable) {}      // ODIN BURN (removable)
         try { context.unregisterReceiver(guildOrderReceiver) } catch (_: Throwable) {}    // GUILD ORDER (removable)
+        try { context.unregisterReceiver(cocMissionReceiver) } catch (_: Throwable) {}    // COC MISSION (removable)
     }
 
     companion object {
@@ -136,5 +150,6 @@ internal class ServiceReceiverRegistry(
         const val ACTION_DAILY_MISSION = "com.roxgarden.DAILY_MISSION"
         const val ACTION_BURN_ODIN = "com.roxgarden.BURN_ODIN"
         const val ACTION_RUN_GUILD_ORDER = "com.roxgarden.RUN_GUILD_ORDER"
+        const val ACTION_RUN_COC_MISSION = "com.roxgarden.RUN_COC_MISSION"
     }
 }

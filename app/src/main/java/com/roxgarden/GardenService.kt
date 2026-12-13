@@ -66,7 +66,9 @@ import com.roxgarden.garden.PlantConfig
 import com.roxgarden.garden.PlantDef
 import com.roxgarden.garden.WeatherScanner
 import com.roxgarden.core.CarnivalTaskId
+import com.roxgarden.core.CocMerchantGroup
 import com.roxgarden.daily.CarnivalScanner
+import com.roxgarden.daily.CocMissionRunner
 import com.roxgarden.daily.DailyMissionRunner
 import com.roxgarden.daily.GuildOrderRunner
 import com.roxgarden.daily.OdinManager
@@ -175,7 +177,7 @@ class GardenService : AccessibilityService() {
                 screenWidth = cw
                 screenHeight = ch
             },
-            isHudShowing = { botHud?.isShowing == true },
+            isHudShowing = { botHud?.isMaskActive == true },
             floatingMaskRectFrac = { floatingControl?.maskRectFrac() },
             onStatsHud = { line -> botHud?.stats(line) },
             isWatchOverlayActive = { debugOverlay?.isWatching == true },
@@ -332,6 +334,12 @@ class GardenService : AccessibilityService() {
                 Log.d(TAG, "GUILD ORDER dipicu manual via broadcast (max=$max)")
                 startGuildOrders(max)
             },
+            onCocMission = { groupId, max ->
+                val group = if (groupId != null) CocMerchantGroup.fromId(groupId) else BotConfig.load(this).cocMerchantGroup
+                Log.d(TAG, "COC MISSION dipicu manual via broadcast (group=${group.id} max=$max)")
+                ensureStartedForManualTask()
+                startCocMission(group, max)
+            },
             onOdinTest = {
                 Log.d(TAG, "ODIN BURN dipicu manual via broadcast")
                 startOdinBurn()
@@ -415,6 +423,29 @@ class GardenService : AccessibilityService() {
     }
     fun startGuildOrders(maxOrders: Int = 8) = jobCoordinator.startGuildOrders(maxOrders)
 
+    // ── COC MISSION (Chamber of Commerce — fitur terpisah, bisa dibuang) ──
+    private val cocMissionRunner by lazy {
+        CocMissionRunner(
+            capture = { captureScreen() },
+            tap = { x, y -> performTap(x, y, "CoC") },
+            swipe = { x1, y1, x2, y2, dur -> performSwipe(x1, y1, x2, y2, dur) },
+            ocrProvider = { ocrProcessor },
+            loadAsset = { path ->
+                try { android.graphics.BitmapFactory.decodeStream(assets.open(path)) }
+                catch (_: Throwable) { null }
+            },
+            hud = { text -> hud(text) },
+            closePanels = { cityNavigator.closePanels() },
+            markActivity = { markGardenActivity() },
+            isRunning = { isRunning },
+            setHudSuppressed = { hide -> botHud?.setSuppressed(hide) }
+        )
+    }
+    fun startCocMission(
+        merchantGroup: CocMerchantGroup = BotConfig.load(this).cocMerchantGroup,
+        maxOrders: Int = 10
+    ) = jobCoordinator.startCocMission(merchantGroup, maxOrders)
+
     // ── ODIN CHECK & BURN (fitur terpisah, bisa dibuang) ──────────────────
     private val odinManager by lazy {
         OdinManager(
@@ -482,13 +513,15 @@ class GardenService : AccessibilityService() {
             isHuntInCooldown = { System.currentTimeMillis() < jobCoordinator.huntCooldownUntilMs },
             isGuildOrdersInCooldown = { System.currentTimeMillis() < jobCoordinator.guildOrderCooldownUntilMs },
             isDailyMissionInCooldown = { System.currentTimeMillis() < jobCoordinator.dailyMissionCooldownUntilMs },
+            isCocInCooldown = { System.currentTimeMillis() < jobCoordinator.cocCooldownUntilMs },
             isGuildOrdersDoneToday = { dayKey -> BotConfig.isGuildOrdersDoneToday(this, dayKey) },
             isDailyMissionDoneToday = { dayKey -> BotConfig.isDailyMissionDoneToday(this, dayKey) },
+            isCocDoneToday = { dayKey -> BotConfig.isCocDoneToday(this, dayKey) },
             onTaskConfirmedDoneToday = { taskId, dayKey ->
                 when (taskId) {
                     CarnivalTaskId.GUILD_ORDERS -> BotConfig.markGuildOrdersDoneToday(this, dayKey)
                     CarnivalTaskId.MISSION_BOARD -> BotConfig.markDailyMissionDoneToday(this, dayKey)
-                    else -> Unit
+                    CarnivalTaskId.CHAMBER_OF_COMMERCE -> BotConfig.markCocDoneToday(this, dayKey)
                 }
             },
             hud = { text -> hud(text) },
@@ -536,6 +569,7 @@ class GardenService : AccessibilityService() {
             handler = handler,
             dailyMissionRunner = dailyMissionRunner,
             guildOrderRunner = guildOrderRunner,
+            cocMissionRunner = cocMissionRunner,
             odinManager = odinManager,
             carnivalScanner = carnivalScanner,
             orchestrator = orchestrator,
@@ -570,8 +604,9 @@ class GardenService : AccessibilityService() {
         cancelDaily: Boolean = true,
         cancelOdin: Boolean = true,
         cancelHunt: Boolean = true,
-        cancelGuildOrder: Boolean = true
-    ) = jobCoordinator.cancelAllActiveWork(cancelOrchestrator, cancelDaily, cancelOdin, cancelHunt, cancelGuildOrder)
+        cancelGuildOrder: Boolean = true,
+        cancelCoc: Boolean = true
+    ) = jobCoordinator.cancelAllActiveWork(cancelOrchestrator, cancelDaily, cancelOdin, cancelHunt, cancelGuildOrder, cancelCoc)
 
     fun startOdinBurn(
         staminaDeficit: Int? = null,
@@ -667,6 +702,7 @@ class GardenService : AccessibilityService() {
             onStop = { stopBot() },
             onRunDaily = { triggerDailyFromFloating() },
             onRunGuildOrder = { triggerGuildOrderFromFloating() },
+            onRunCoc = { triggerCocFromFloating() },
             onToggleHud = { botHud?.toggle(); floatingControl?.refreshState() },
             onToggleWatch = { debugOverlay?.toggleWatch(); floatingControl?.refreshState() },
             onToggleDebug = { debugOverlay?.toggle(); floatingControl?.refreshState() },
@@ -837,6 +873,11 @@ class GardenService : AccessibilityService() {
     private fun triggerGuildOrderFromFloating() {
         ensureStartedForManualTask()
         startGuildOrders(8)
+    }
+
+    private fun triggerCocFromFloating() {
+        ensureStartedForManualTask()
+        startCocMission()
     }
 
     /** Nyalakan bot — dipakai START manual dan auto-resume setelah proses dibunuh sistem. */

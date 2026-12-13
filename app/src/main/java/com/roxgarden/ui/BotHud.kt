@@ -49,6 +49,11 @@ class BotHud(
     private var view: HudView? = null
     var isShowing = false
         private set
+    @Volatile private var suppressed = false
+
+    /** True bila HUD terpasang DAN tidak sedang disembunyikan sementara (untuk mask capture). */
+    val isMaskActive: Boolean
+        get() = isShowing && !suppressed
 
     private val lines = ArrayDeque<String>()   // baris terbaru di depan
     private val marks = mutableListOf<TapMark>()
@@ -74,6 +79,7 @@ class BotHud(
             wm.addView(v, params)
             usedWm = wm
             view = v
+            suppressed = false
             isShowing = true
             Log.d(TAG, "HUD ON")
         } catch (t: Throwable) {
@@ -87,8 +93,20 @@ class BotHud(
         view?.let { v -> runCatching { (usedWm ?: context.getSystemService(WindowManager::class.java)).removeView(v) } }
         usedWm = null
         view = null
+        suppressed = false
         isShowing = false
         Log.d(TAG, "HUD OFF")
+    }
+
+    /**
+     * Sembunyikan HUD sementara tanpa melepas window (mis. saat membaca teks pojok kiri-bawah
+     * "Remaining orders" di Merchant Group List). Mematikan [isMaskActive] agar frame capture
+     * tidak menghitamkan area pojok kiri-bawah.
+     */
+    fun setSuppressed(hide: Boolean) {
+        suppressed = hide
+        val v = view ?: return
+        v.post { v.visibility = if (hide) View.INVISIBLE else View.VISIBLE }
     }
 
     fun toggle() { if (isShowing) hide() else show() }

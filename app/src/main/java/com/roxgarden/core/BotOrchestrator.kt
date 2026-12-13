@@ -9,6 +9,7 @@ enum class BotPhase(val badge: String) {
     BURN_ODIN("🔥 ODIN"),
     DAILY_MISSION("🎯 DAILY"),
     GUILD_ORDERS("📜 GUILD"),
+    COC_MISSION("🪙 COC"),
     GARDENING("🌱 GARDEN"),
     HUNT_MONSTER("⚔ HUNT"),
     IDLE_WAIT("⏳ WAIT")
@@ -26,6 +27,8 @@ sealed class BotDecision {
     data class RunDailyMission(val remaining: Int) : BotDecision()
 
     data class RunGuildOrders(val remaining: Int) : BotDecision()
+
+    data class RunCocMission(val merchantGroup: CocMerchantGroup) : BotDecision()
 
     data class StartGardening(val needsNavigate: Boolean, val highOdin: Boolean) : BotDecision()
 
@@ -57,8 +60,10 @@ class BotOrchestrator(
     private val isHuntInCooldown: () -> Boolean = { false },
     private val isGuildOrdersInCooldown: () -> Boolean = { false },
     private val isDailyMissionInCooldown: () -> Boolean = { false },
+    private val isCocInCooldown: () -> Boolean = { false },
     private val isGuildOrdersDoneToday: (String) -> Boolean = { false },
     private val isDailyMissionDoneToday: (String) -> Boolean = { false },
+    private val isCocDoneToday: (String) -> Boolean = { false },
     private val onTaskConfirmedDoneToday: (CarnivalTaskId, String) -> Unit = { _, _ -> },
     private val hud: (String) -> Unit,
     private val onPhaseChanged: (BotPhase) -> Unit
@@ -150,11 +155,12 @@ class BotOrchestrator(
             )
         }
 
-        // Prioritas 3: Cek Carnival untuk Guild Orders & Daily Mission Board (ketika Odin < ambang tinggi).
+        // Prioritas 3: Cek Carnival untuk Guild Orders, CoC Mission & Daily Mission Board (ketika Odin < ambang tinggi).
         if (odin == null || odin < cfg.odinHighThreshold) {
             val wantGuild = cfg.enableGuildOrders && !isGuildOrdersInCooldown() && !isGuildOrdersDoneToday(todayKey)
+            val wantCoc = cfg.enableCoc && !isCocInCooldown() && !isCocDoneToday(todayKey)
             val wantDaily = cfg.enableDailyMission && !isDailyMissionInCooldown() && !isDailyMissionDoneToday(todayKey)
-            if (wantGuild || wantDaily) {
+            if (wantGuild || wantCoc || wantDaily) {
                 val snap = try { scanCarnival(dayChanged) } catch (_: Throwable) {
                     CarnivalSnapshot(false, emptyMap(), todayKey, System.currentTimeMillis())
                 }
@@ -162,6 +168,10 @@ class BotOrchestrator(
                     if (snap.tasks.containsKey(CarnivalTaskId.GUILD_ORDERS) &&
                         snap.isTaskDone(CarnivalTaskId.GUILD_ORDERS)) {
                         onTaskConfirmedDoneToday(CarnivalTaskId.GUILD_ORDERS, todayKey)
+                    }
+                    if (snap.tasks.containsKey(CarnivalTaskId.CHAMBER_OF_COMMERCE) &&
+                        snap.isTaskDone(CarnivalTaskId.CHAMBER_OF_COMMERCE)) {
+                        onTaskConfirmedDoneToday(CarnivalTaskId.CHAMBER_OF_COMMERCE, todayKey)
                     }
                     if (snap.tasks.containsKey(CarnivalTaskId.MISSION_BOARD) &&
                         snap.isTaskDone(CarnivalTaskId.MISSION_BOARD)) {
@@ -175,6 +185,12 @@ class BotOrchestrator(
                             Log.d(TAG, "DECIDE -> GUILD_ORDERS (sisa=$rem, odin=$odin)")
                             return BotDecision.RunGuildOrders(rem)
                         }
+                    }
+                    if (wantCoc &&
+                        snap.tasks.containsKey(CarnivalTaskId.CHAMBER_OF_COMMERCE) &&
+                        !snap.isTaskDone(CarnivalTaskId.CHAMBER_OF_COMMERCE)) {
+                        Log.d(TAG, "DECIDE -> COC_MISSION (group=${cfg.cocMerchantGroup.id}, odin=$odin)")
+                        return BotDecision.RunCocMission(cfg.cocMerchantGroup)
                     }
                     if (wantDaily && !snap.isTaskDone(CarnivalTaskId.MISSION_BOARD)) {
                         val rem = snap.remainingFor(CarnivalTaskId.MISSION_BOARD, 10)

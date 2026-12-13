@@ -42,6 +42,7 @@ class FloatingControlManager(
     private val onStop: () -> Unit,
     private val onRunDaily: () -> Unit,
     private val onRunGuildOrder: () -> Unit = {},
+    private val onRunCoc: () -> Unit = {},
     private val onToggleHud: () -> Unit,
     private val onToggleWatch: () -> Unit,
     private val onToggleDebug: () -> Unit,
@@ -344,7 +345,7 @@ class FloatingControlManager(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 34)
         ).apply { bottomMargin = dp(ctx, 6) })
 
-        // Baris 2: Daily Mission + Mode G1/G2
+        // Baris 2: Daily Mission + Guild Orders + CoC Mission
         val row2 = makeRow(ctx, bottomMarginDp = 6)
         val dailyBtn = makeActionButton(ctx, "🎯 Daily", Color.rgb(37, 99, 235), 11.5f) {
             expanded = false
@@ -362,14 +363,17 @@ class FloatingControlManager(
                 mainHandler.postDelayed({ refreshStateOnMain() }, 250)
             }, 350)
         }
-        val modeBtn = makeActionButton(ctx, modeLabel(), Color.rgb(55, 65, 81), 11f) {
-            cycleMode()
-            refreshStateOnMain()
+        val cocBtn = makeActionButton(ctx, "🪙 CoC", Color.rgb(180, 83, 9), 11.5f) {
+            expanded = false
+            syncExpandedUI()
+            mainHandler.postDelayed({
+                onRunCoc()
+                mainHandler.postDelayed({ refreshStateOnMain() }, 250)
+            }, 350)
         }
-        btnMode = modeBtn
         row2.addView(dailyBtn, weightLp(ctx, rightMarginDp = 4))
         row2.addView(guildBtn, weightLp(ctx, rightMarginDp = 4))
-        row2.addView(modeBtn, weightLp(ctx, rightMarginDp = 0))
+        row2.addView(cocBtn, weightLp(ctx, rightMarginDp = 0))
         panel.addView(row2)
 
         // Baris 3: Toggle overlay (HUD / Live Box / Kalibrasi)
@@ -394,9 +398,14 @@ class FloatingControlManager(
         row3.addView(dbgBtn, weightLp(ctx, rightMarginDp = 0))
         panel.addView(row3)
 
-        // Baris 4: Buka App lengkap + Sembunyikan popup
+        // Baris 4: Mode G1/G2 + Buka App lengkap + Sembunyikan popup
         val row4 = makeRow(ctx, bottomMarginDp = 0)
-        val appBtn = makeActionButton(ctx, "📱 Pengaturan", Color.argb(190, 45, 55, 72), 10.5f) {
+        val modeBtn = makeActionButton(ctx, modeLabel(), Color.rgb(55, 65, 81), 10.5f) {
+            cycleMode()
+            refreshStateOnMain()
+        }
+        btnMode = modeBtn
+        val appBtn = makeActionButton(ctx, "📱 App", Color.argb(190, 45, 55, 72), 10.5f) {
             expanded = false
             syncExpandedUI()
             onOpenApp()
@@ -404,7 +413,8 @@ class FloatingControlManager(
         val closeBtn = makeActionButton(ctx, "✕ Tutup", Color.argb(190, 90, 40, 45), 10.5f) {
             hide()
         }
-        row4.addView(appBtn, weightLp(ctx, rightMarginDp = 4))
+        row4.addView(modeBtn, weightLp(ctx, rightMarginDp = 3))
+        row4.addView(appBtn, weightLp(ctx, rightMarginDp = 3))
         row4.addView(closeBtn, weightLp(ctx, rightMarginDp = 0))
         panel.addView(row4)
 

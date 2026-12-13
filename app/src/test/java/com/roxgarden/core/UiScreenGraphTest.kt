@@ -45,6 +45,7 @@ class UiScreenGraphTest {
             ScreenId.AUTO_ATTACK_POPUP to "auto attack nearby monsters all monsters alligator",
             ScreenId.GARDENING_ENCYCLOPEDIA to "gardening level:11 gardening encyclopedia:13/105 common area growth time currently gatherable",
             ScreenId.MISSION_BOARD to "mission board mission progress 2/10 quests refresh complete immediately",
+            ScreenId.COC_MERCHANT_LIST to "merchant group list kafra cool event corporation cat hand services remaining orders: 7 remaining number of orders resets on every monday",
             ScreenId.WORLD_MAP to "glast heim geffen prontera show affiliated areas hide defending guild",
             ScreenId.ODIN_BLESSING to "odin's blessing killing monsters automatically consumes obtain blessing recommended training points turns off when stamina is full",
             ScreenId.ODIN_TRAINING_POINTS to "odin's blessing recommended training points alligator zenhai marsh seal go",

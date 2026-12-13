@@ -15,10 +15,12 @@ class BotOrchestratorTest {
         stamina: Pair<Int, Int>?,
         dailyRemaining: Int = 0,
         guildRemaining: Int = 0,
+        cocRemaining: Int = 0,
         inWindow: Boolean = true,
         nextWindowMs: Long = 0L,
         huntCooldown: Boolean = false,
-        guildCooldown: Boolean = false
+        guildCooldown: Boolean = false,
+        cocCooldown: Boolean = false
     ): BotOrchestrator {
         val snap = CarnivalSnapshot(
             panelOpen = true,
@@ -40,6 +42,15 @@ class BotOrchestratorTest {
                     remaining = guildRemaining,
                     cardX = null,
                     cardY = null
+                ),
+                CarnivalTaskId.CHAMBER_OF_COMMERCE to CarnivalTaskStatus(
+                    id = CarnivalTaskId.CHAMBER_OF_COMMERCE,
+                    done = cocRemaining <= 0,
+                    current = 10 - cocRemaining,
+                    max = 10,
+                    remaining = cocRemaining,
+                    cardX = null,
+                    cardY = null
                 )
             ),
             dayKey = "2026-12-11",
@@ -55,6 +66,7 @@ class BotOrchestratorTest {
             millisUntilNextGardenWindow = { nextWindowMs },
             isHuntInCooldown = { huntCooldown },
             isGuildOrdersInCooldown = { guildCooldown },
+            isCocInCooldown = { cocCooldown },
             hud = {},
             onPhaseChanged = {}
         )
@@ -248,5 +260,67 @@ class BotOrchestratorTest {
         }
         val ratio = CarnivalScanner.computeVividGreenRatio(withCheck, w, h, 0, 0, w, h)
         assertTrue("Rasio centang hijau harus >= threshold ($ratio)", ratio >= CarnivalScanner.GREEN_CHECK_RATIO_THRESHOLD)
+    }
+
+    @Test
+    fun lowOdinRunsCocAfterGuildAndBeforeDailyAndRespectsCooldown() = runBlocking {
+        val cfg = BotSettings(
+            enableOdinBurn = true,
+            enableDailyMission = true,
+            enableGuildOrders = true,
+            enableCoc = true,
+            cocMerchantGroup = CocMerchantGroup.KINGDOM_ARMAMENT,
+            enableGardening = true
+        )
+        val orch = makeOrchestrator(
+            settings = cfg,
+            odin = 5000,
+            stamina = 4000 to 4000,
+            dailyRemaining = 10,
+            guildRemaining = 0,
+            cocRemaining = 10,
+            cocCooldown = false
+        )
+        val first = orch.decide(isAlreadyAtGarden = true, cachedStamCur = 4000, cachedStamMax = 4000)
+        assertTrue("Harus memilih RunCocMission setelah Guild selesai dan sebelum Daily", first is BotDecision.RunCocMission)
+        assertEquals(CocMerchantGroup.KINGDOM_ARMAMENT, (first as BotDecision.RunCocMission).merchantGroup)
+
+        val orchCooldown = makeOrchestrator(
+            settings = cfg,
+            odin = 5000,
+            stamina = 4000 to 4000,
+            dailyRemaining = 10,
+            guildRemaining = 0,
+            cocRemaining = 10,
+            cocCooldown = true
+        )
+        val second = orchCooldown.decide(isAlreadyAtGarden = true, cachedStamCur = 4000, cachedStamMax = 4000)
+        assertTrue("Saat CoC cooldown, harus lanjut ke Daily Mission", second is BotDecision.RunDailyMission)
+    }
+
+    @Test
+    fun skipsCarnivalWhenGuildCocAndDailyAllDoneToday() = runBlocking {
+        var scanned = false
+        val orch = BotOrchestrator(
+            loadSettings = {
+                BotSettings(enableGuildOrders = true, enableCoc = true, enableDailyMission = true, enableGardening = true)
+            },
+            readTopLeftHud = { HudTopLeftReading(5000, 4000 to 4000) },
+            readStaminaFromProfile = { 4000 to 4000 },
+            scanCarnival = {
+                scanned = true
+                CarnivalSnapshot(false, emptyMap(), "2026-12-13", 1_000_000L)
+            },
+            isOdinBurnInCooldown = { false },
+            isInGardenWindow = { true },
+            isGuildOrdersDoneToday = { true },
+            isCocDoneToday = { true },
+            isDailyMissionDoneToday = { true },
+            hud = {},
+            onPhaseChanged = {}
+        )
+        val decision = orch.decide(isAlreadyAtGarden = true, cachedStamCur = 4000, cachedStamMax = 4000)
+        assertFalse("Carnival tidak boleh dibuka kalau Guild, CoC & Daily semua selesai hari ini", scanned)
+        assertTrue(decision is BotDecision.StartGardening)
     }
 }
