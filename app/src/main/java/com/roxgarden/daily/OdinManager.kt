@@ -1076,13 +1076,7 @@ class OdinManager(
         setAutoFight(wantOn = true)
 
         val sessionStart = System.currentTimeMillis()
-        var bestStartOdin = startOdin
-        var lowestOdin = startOdin ?: ODIN_MAX
-        var lastOdin = startOdin
-        var lastDropMs = sessionStart
-        var lastAutoRecheckMs = sessionStart
-        var toggledOnce = false
-        var offHudStreak = 0
+        val state = BurnSessionState(startOdin, sessionStart)
 
         try {
             while (System.currentTimeMillis() - sessionStart < BURN_MAX_DURATION_MS) {
@@ -1133,33 +1127,33 @@ class OdinManager(
                 }
                 if (shot != null) {
                     if (onHud) {
-                        offHudStreak = 0
+                        state.offHudStreak = 0
                     } else {
-                        offHudStreak++
-                        if (offHudStreak >= 2) {
+                        state.offHudStreak++
+                        if (state.offHudStreak >= 2) {
                             Log.w(TAG, "panel menutupi HUD saat burnOdin -> closePanels()")
                             hud("🧹 tutup panel nyangkut")
                             closePanels()
-                            offHudStreak = 0
+                            state.offHudStreak = 0
                             continue
                         }
                     }
                 }
 
                 if (cur != null) {
-                    lastOdin = cur
-                    if (bestStartOdin == null) {
-                        bestStartOdin = cur
-                        lowestOdin = cur
+                    state.lastOdin = cur
+                    if (state.bestStartOdin == null) {
+                        state.bestStartOdin = cur
+                        state.lowestOdin = cur
                     }
-                    if (cur < lowestOdin) {
-                        lowestOdin = cur
-                        lastDropMs = System.currentTimeMillis()
+                    if (cur < state.lowestOdin) {
+                        state.lowestOdin = cur
+                        state.lastDropMs = System.currentTimeMillis()
                         markActivity()
                     }
-                    val burned = (bestStartOdin - lowestOdin).coerceAtLeast(0)
+                    val burned = (state.bestStartOdin!! - state.lowestOdin).coerceAtLeast(0)
                     hud("🔥 Odin: $cur (-$burned)")
-                    Log.d(TAG, "burnOdin: cur=$cur lowest=$lowestOdin burned=$burned")
+                    Log.d(TAG, "burnOdin: cur=$cur lowest=${state.lowestOdin} burned=$burned")
 
                     // 1. Odin habis total
                     if (cur <= 0) {
@@ -1172,7 +1166,7 @@ class OdinManager(
                         break
                     }
                     // 3. Sudah terbakar >= stableMinBurn lalu diam 60 detik -> "Turns off when Stamina is full" aktif
-                    val sinceDrop = System.currentTimeMillis() - lastDropMs
+                    val sinceDrop = System.currentTimeMillis() - state.lastDropMs
                     val stableMinBurn = minOf(MIN_BURN_FOR_STABLE_DONE, (targetBurn / 2).coerceAtLeast(30))
                     if (burned >= stableMinBurn && sinceDrop >= BURN_STABLE_DONE_MS) {
                         Log.d(TAG, "Odin berhenti turun ${sinceDrop / 1000}s sesudah -$burned -> stamina penuh, selesai")
@@ -1180,17 +1174,17 @@ class OdinManager(
                     }
                     // 3b. Cepat nyalakan ulang auto-fight jika mati di spot monster (tanpa buka panel Odin)
                     if (sinceDrop >= AUTO_RECHECK_AFTER_MS &&
-                        System.currentTimeMillis() - lastAutoRecheckMs >= AUTO_RECHECK_GAP_MS &&
+                        System.currentTimeMillis() - state.lastAutoRecheckMs >= AUTO_RECHECK_GAP_MS &&
                         autoRatio != null && autoRatio < AUTO_FIGHT_CYAN_RATIO) {
-                        lastAutoRecheckMs = System.currentTimeMillis()
+                        state.lastAutoRecheckMs = System.currentTimeMillis()
                         Log.w(TAG, "Odin belum turun & auto-fight mati (ratio=${"%.2f".format(autoRatio)}) -> nyalakan ulang")
                         hud("⚔ nyalakan ulang auto-fight")
                         setAutoFight(wantOn = true)
                         continue
                     }
                     // 4. Belum turun sama sekali setelah 45 detik -> mungkin toggle Odin's Blessing OFF
-                    if (burned == 0 && !toggledOnce && sinceDrop >= TOGGLE_RETRY_AFTER_MS) {
-                        toggledOnce = true
+                    if (burned == 0 && !state.toggledOnce && sinceDrop >= TOGGLE_RETRY_AFTER_MS) {
+                        state.toggledOnce = true
                         toggleOdinBlessingState()
                         setAutoFight(wantOn = true)
                         continue
@@ -1207,10 +1201,24 @@ class OdinManager(
             // WAJIB matikan auto-fight sebelum kembali ke gardening / Daily Mission!
             setAutoFight(wantOn = false)
             markActivity()
-            Log.d(TAG, "=== ODIN BURN selesai (lastOdin=$lastOdin) ===")
+            Log.d(TAG, "=== ODIN BURN selesai (lastOdin=${state.lastOdin}) ===")
         }
-        val totalBurned = bestStartOdin?.let { (it - lowestOdin).coerceAtLeast(0) } ?: 0
-        return BurnResult(lastOdin, totalBurned)
+        val totalBurned = state.bestStartOdin?.let { (it - state.lowestOdin).coerceAtLeast(0) } ?: 0
+        return BurnResult(state.lastOdin, totalBurned)
+    }
+
+    /**
+     * State mutable sesi burn Odin (dipakai loop polling di [burnOdin]).
+     * Menggantikan kumpulan variabel lokal agar [burnOdin] tetap ringkas.
+     */
+    private class BurnSessionState(startOdin: Int?, sessionStart: Long) {
+        var bestStartOdin: Int? = startOdin
+        var lowestOdin: Int = startOdin ?: ODIN_MAX
+        var lastOdin: Int? = startOdin
+        var lastDropMs: Long = sessionStart
+        var lastAutoRecheckMs: Long = sessionStart
+        var toggledOnce: Boolean = false
+        var offHudStreak: Int = 0
     }
 
     /**
@@ -1275,34 +1283,9 @@ class OdinManager(
         hud("⚔ hunt monster ($reason)")
 
         if (!alreadyAtSpot) {
-            val (panelOpen, _) = openOdinPanel()
-            if (!panelOpen) {
-                Log.w(TAG, "panel Odin's Blessing gagal dibuka -> batal huntMonsters")
-                hud("⚠ gagal buka panel Odin")
-                closePanels()
+            if (!travelToMonsterSpot(monsterSlotIndex, "huntMonsters", "🚶 menuju spot hunt monster")) {
                 return false
             }
-            // Biarkan Odin ON sesuai preferensi user agar stamina ikut terisi jika belum penuh.
-            ensureOdinToggleOn()
-
-            if (!tapRecommendedTrainingPoints()) {
-                closePanels()
-                return false
-            }
-            if (!tapFirstRecommendedMonsterGo(monsterSlotIndex)) {
-                val s = captureRetry()
-                if (s != null) {
-                    tap(REC_CLOSE_X * s.width, REC_CLOSE_Y * s.height)
-                    s.recycle()
-                    delay(800)
-                }
-                closePanels()
-                return false
-            }
-
-            tapFlyWingIfShown(4000L)
-            hud("🚶 menuju spot hunt monster")
-            waitUntilArrivedAtMonster()
         }
 
         setAutoFight(wantOn = true)
@@ -1386,6 +1369,50 @@ class OdinManager(
             markActivity()
             Log.d(TAG, "=== HUNT MONSTER selesai ===")
         }
+        return true
+    }
+
+    /**
+     * Tahap navigasi bersama: buka panel Odin's Blessing, pastikan toggle ON, pilih monster
+     * [monsterSlotIndex] di Recommended Training Points, lalu tunggu tiba di spot.
+     *
+     * @param contextLabel label pemanggil untuk pesan log (mis. "huntMonsters").
+     * @param hudMessage pesan HUD saat perjalanan menuju spot monster.
+     * @return true jika berhasil tiba di spot monster, false jika gagal berangkat (panel sudah ditutup).
+     */
+    private suspend fun travelToMonsterSpot(
+        monsterSlotIndex: Int,
+        contextLabel: String,
+        hudMessage: String
+    ): Boolean {
+        val (panelOpen, _) = openOdinPanel()
+        if (!panelOpen) {
+            Log.w(TAG, "panel Odin's Blessing gagal dibuka -> batal $contextLabel")
+            hud("⚠ gagal buka panel Odin")
+            closePanels()
+            return false
+        }
+        // Biarkan Odin ON sesuai preferensi user agar stamina ikut terisi jika belum penuh.
+        ensureOdinToggleOn()
+
+        if (!tapRecommendedTrainingPoints()) {
+            closePanels()
+            return false
+        }
+        if (!tapFirstRecommendedMonsterGo(monsterSlotIndex)) {
+            val s = captureRetry()
+            if (s != null) {
+                tap(REC_CLOSE_X * s.width, REC_CLOSE_Y * s.height)
+                s.recycle()
+                delay(800)
+            }
+            closePanels()
+            return false
+        }
+
+        tapFlyWingIfShown(4000L)
+        hud(hudMessage)
+        waitUntilArrivedAtMonster()
         return true
     }
 }
