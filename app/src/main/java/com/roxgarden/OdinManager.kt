@@ -651,8 +651,11 @@ class OdinManager(
         val rr = (rectFrac[2] * sw).toInt().coerceIn(rl + tw, sw)
         val rb = (rectFrac[3] * sh).toInt().coerceIn(rt + th, sh)
 
-        val screenPx = IntArray(sw * sh)
-        screen.getPixels(screenPx, 0, sw, 0, 0, sw, sh)
+        // Baca piksel HANYA kotak pencarian. Dulu satu layar penuh (IntArray 3.7MB per
+        // panggilan) padahal kotaknya kecil, jadi GC ikut bekerja di tiap poll.
+        val rw = rr - rl; val rh = rb - rt
+        val screenPx = IntArray(rw * rh)
+        screen.getPixels(screenPx, 0, rw, rl, rt, rw, rh)
         val tmplPx = IntArray(tw * th)
         tmpl.getPixels(tmplPx, 0, tw, 0, 0, tw, th)
 
@@ -664,7 +667,7 @@ class OdinManager(
                 var ssd = 0L
                 outer@ for (ty in 0 until th step step) {
                     for (tx in 0 until tw step step) {
-                        val sp = screenPx[(dy + ty) * sw + (dx + tx)]
+                        val sp = screenPx[(dy - rt + ty) * rw + (dx - rl + tx)]
                         val tp = tmplPx[ty * tw + tx]
                         val dr = (sp shr 16 and 0xff) - (tp shr 16 and 0xff)
                         val dg = (sp shr 8 and 0xff) - (tp shr 8 and 0xff)
