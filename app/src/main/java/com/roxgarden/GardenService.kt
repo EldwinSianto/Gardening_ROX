@@ -8,8 +8,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.Intent
-import android.content.BroadcastReceiver
-import android.content.IntentFilter
+
 import android.os.Build
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -27,6 +26,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import com.roxgarden.core.ServiceWatchdog
 import com.roxgarden.ocr.ModelManager
 import com.roxgarden.garden.GardenScreenAnalyzer.GameStatus
 import com.roxgarden.garden.GardenScreenAnalyzer.GardeningMode
@@ -55,6 +55,7 @@ import com.roxgarden.core.BotDecision
 import com.roxgarden.core.BotOrchestrator
 import com.roxgarden.core.BotPhase
 import com.roxgarden.core.PerfStats
+import com.roxgarden.core.ServiceReceiverRegistry
 import com.roxgarden.core.TapTracker
 import com.roxgarden.garden.CityNavigator
 import com.roxgarden.garden.GardenPlanner
@@ -100,7 +101,35 @@ class GardenService : AccessibilityService() {
     // Obatnya: kalau sekian lama TIDAK ADA aktivitas kebun padahal masih di dalam window gardening,
     // paksa navigasi ulang (force) supaya tombol lokasi menuntun karakter kembali ke kebun.
     private val GARDEN_STUCK_MS = 5 * 60_000L
-    @Volatile private var lastGardenActivityMs = 0L
+    // State watchdog (lastGardenActivityMs) hidup di ServiceWatchdog — lihat core/ServiceWatchdog.kt
+    private val watchdog: ServiceWatchdog by lazy {
+        ServiceWatchdog(
+            stuckThresholdMs = GARDEN_STUCK_MS,
+            tag = TAG,
+            setGardenPaused = { gardenPaused = it },
+            removeLoopCallbacks = { handler.removeCallbacks(gardenLoop) },
+            launchRecovery = { block -> jobCoordinator.gardenAuxJob = scope.launch { block() } },
+            getLoopGeneration = { loopGeneration },
+            bumpLoopGeneration = { ++loopGeneration },
+            cancelAuxJob = { jobCoordinator.gardenAuxJob?.cancel() },
+            isRunning = { isRunning },
+            repostLoop = { loop, gen -> handler.post { if (isRunning && gen == loopGeneration) handler.postDelayed(loop, 5000) } },
+            reloadPlantSelection = { reloadPlantSelection() },
+            resolveRecoveryTarget = { stuckRecoveryTarget() },
+            navigateToTarget = { target ->
+                val choice = target as GardenPlanner.Choice
+                cityNavigator.navigateTo(choice.plant, choice.city, force = true)
+            },
+            onRecoverySuccess = { target ->
+                val choice = target as GardenPlanner.Choice
+                currentPlantId = choice.plant.id; currentCity = choice.city
+                Log.d(TAG, "WATCHDOG: navigasi ulang BERHASIL → '${choice.plant.displayName}' @ '${choice.city}'")
+            },
+            onRecoveryFailure = {
+                Log.w(TAG, "WATCHDOG: navigasi ulang GAGAL — dicoba lagi 5 menit lagi")
+            }
+        )
+    }
 
     // ── MULTI-DISPLAY (tab MuMu = display terpisah) ────────────────────────
     // Capture & gesture diarahkan ke display tempat game berada — urutan buka tab jadi tak penting.
@@ -270,72 +299,8 @@ class GardenService : AccessibilityService() {
         )
     }
 
-    /**
-     * Pemicu Daily Mission. KONTRAK WAJIB: gardenLoop.run() TIDAK menjadwalkan ulang dirinya
-     * saat gardenPaused true — ia return begitu saja. Jadi siapa pun yang mem-pause WAJIB
-     * mem-post ulang loop di finally. Kalau terlewat, gardening MATI DIAM-DIAM sampai app
-     * di-restart: tanpa error, tanpa gejala di HUD.
-     *
-     * markGardenActivity() juga wajib: run bisa 10-30 menit sedangkan GARDEN_STUCK_MS cuma
-     * 5 menit, jadi tanpa reset watchdog langsung memicu navigasi ulang yang tak perlu.
-     */
-    @Volatile private var dailyMissionJob: Job? = null
-    @Volatile private var dailyMissionCooldownUntilMs: Long = 0L
-
     fun startDailyMission(maxMissions: Int, skipNav: Boolean = false) {
-        if (gardenPaused || isHandlingCaptcha) {
-            Log.w(TAG, "Daily mission ditolak: bot sedang sibuk (paused=$gardenPaused captcha=$isHandlingCaptcha)")
-            hud("⚠ daily mission ditolak, bot sibuk")
-            return
-        }
-        cancelAllActiveWork(cancelOrchestrator = false, cancelDaily = true, cancelOdin = true)
-        gardenPaused = true
-        handler.removeCallbacks(gardenLoop)
-        dailyMissionJob = scope.launch {
-            var res = DailyMissionRunner.DailyMissionResult(0, maxMissions, hitBlocker = false)
-            try {
-                res = dailyMissionRunner.run(maxMissions, skipNav)
-            } catch (_: kotlinx.coroutines.CancellationException) {
-                Log.d(TAG, "Daily mission dihentikan oleh user (STOP)")
-            } catch (t: Throwable) {
-                Log.e(TAG, "Daily mission crash: ${t.javaClass.simpleName}: ${t.message}")
-                hud("💥 daily mission error")
-                res = DailyMissionRunner.DailyMissionResult(0, maxMissions, hitBlocker = true)
-            } finally {
-                dailyMissionJob = null
-                // Jangan navigasi balik ke kebun atau re-post gardenLoop kalau user baru saja
-                // menekan STOP di tengah Daily Mission.
-                if (isRunning) {
-                    // Misi harian meninggalkan karakter di map mana pun (Comodo Cave, Sograt
-                    // Desert, ...). Gardening akan BUTA di sana sampai watchdog 5 menit menyala,
-                    // jadi navigasi balik dilakukan sekarang selagi gardenPaused masih true.
-                    //
-                    // currentCity/currentPlantId WAJIB direset dulu: keduanya mencatat lokasi
-                    // terakhir untuk GARDENING, dan sesudah misi keduanya basi. Tanpa reset,
-                    // planAndNavigate() membandingkan tujuan dengan catatan basi itu,
-                    // menyimpulkan "sudah di lokasi", lalu tidak pindah ke mana-mana.
-                    try {
-                        carnivalScanner.invalidateCache()
-                    } catch (_: Throwable) {}
-                    if (!res.hitBlocker && res.target > 0 && res.completed >= res.target) {
-                        BotConfig.markDailyMissionDoneToday(this@GardenService)
-                        Log.d(TAG, "Daily Mission ditandai selesai hari ini (${res.completed}/${res.target})")
-                    } else if (res.hitBlocker || (res.target > 0 && res.completed < res.target)) {
-                        dailyMissionCooldownUntilMs = System.currentTimeMillis() + 30 * 60_000L
-                    }
-                    markGardenActivity()
-                    gardenPaused = false
-                    handler.post {
-                        if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden = false)
-                    }
-                    Log.d(TAG, "=== DAILY MISSION selesai (${res.completed}/${res.target}), evaluasi ulang via BotOrchestrator ===")
-                } else {
-                    gardenPaused = false
-                    Log.d(TAG, "=== DAILY MISSION dihentikan (bot OFF) ===")
-                }
-                floatingControl?.refreshState()
-            }
-        }
+        jobCoordinator.startDailyMission(maxMissions, skipNav)
     }
 
     /**
@@ -354,16 +319,82 @@ class GardenService : AccessibilityService() {
         updateRealDisplaySize()
     }
 
-    // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.DAILY_MISSION --ei max 0
-    // Tambah --ez skipnav true untuk langsung ke loop misi (lewati navigasi papan) saat menyetel.
-    private val dailyMissionReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            val max = intent?.getIntExtra("max", 10) ?: 10
-            val skipNav = intent?.getBooleanExtra("skipnav", false) ?: false
-            Log.d(TAG, "DAILY MISSION dipicu manual via broadcast (max=$max skipnav=$skipNav)")
-            startDailyMission(max, skipNav)
-        }
+    // Receiver broadcast test/ADB trigger diekstrak ke ServiceReceiverRegistry (Extract Class)
+    // — action, RECEIVER_EXPORTED, dan perilaku identik 100%.
+    private val receiverRegistry: ServiceReceiverRegistry by lazy {
+        ServiceReceiverRegistry(
+            context = this,
+            onDailyMission = { max, skipNav ->
+                Log.d(TAG, "DAILY MISSION dipicu manual via broadcast (max=$max skipnav=$skipNav)")
+                startDailyMission(max, skipNav)
+            },
+            onGuildOrder = { max ->
+                Log.d(TAG, "GUILD ORDER dipicu manual via broadcast (max=$max)")
+                startGuildOrders(max)
+            },
+            onOdinTest = {
+                Log.d(TAG, "ODIN BURN dipicu manual via broadcast")
+                startOdinBurn()
+            },
+            onWeatherTest = {
+                Log.d(TAG, "WEATHER scan dipicu manual via broadcast")
+                gardenPaused = true
+                handler.removeCallbacks(gardenLoop)
+                scope.launch {
+                    try {
+                        reloadPlantSelection()
+                        weatherScanner.scan()
+                        planAndNavigate()
+                    } finally {
+                        gardenPaused = false
+                        handler.post { handler.postDelayed(gardenLoop, 6000) }
+                    }
+                }
+            },
+            onNavTest = { plantId, cityArg ->
+                reloadPlantSelection()
+                gardenPaused = true
+                handler.removeCallbacks(gardenLoop)
+                scope.launch {
+                    try {
+                        if (plantId != null) {
+                            val plant = PlantCatalog.byId(plantId) ?: run {
+                                Log.w(TAG, "NAV_BOOST: plant '$plantId' tidak ada di katalog"); return@launch
+                            }
+                            val city = cityArg ?: plant.cities.firstOrNull() ?: run {
+                                Log.w(TAG, "NAV_BOOST: '$plantId' tak punya kota"); return@launch
+                            }
+                            Log.d(TAG, "NAV_BOOST manual → '${plant.displayName}' @ '$city'")
+                            if (cityNavigator.navigateTo(plant, city)) { currentPlantId = plant.id; currentCity = city }
+                        } else {
+                            planAndNavigate()
+                        }
+                    } finally {
+                        gardenPaused = false
+                        handler.post { handler.postDelayed(gardenLoop, 6000) }
+                    }
+                }
+            },
+            onStuckTest = {
+                Log.d(TAG, "STUCK_TEST: paksa pemulihan navigasi sekarang")
+                watchdog.forceStuck()
+                recoverStuckNavigation(gardenLoop)
+            },
+            onPanelTest = {
+                gardenPaused = true
+                handler.removeCallbacks(gardenLoop)
+                scope.launch {
+                    try {
+                        val ok = cityNavigator.ensureLifeMenuOpen()
+                        Log.d(TAG, "PANEL_TEST hasil: ${if (ok) "panel menu SIAP (Life terlihat)" else "GAGAL buka panel menu"}")
+                    } finally {
+                        gardenPaused = false
+                        handler.post { handler.postDelayed(gardenLoop, 6000) }
+                    }
+                }
+            },
+            syncDisplayForTestBroadcast = { syncDisplayForTestBroadcast() }
+        )
     }
 
     // ── GUILD ORDERS (fitur terpisah, bisa dibuang) ────────────────────────
@@ -382,73 +413,7 @@ class GardenService : AccessibilityService() {
             isRunning = { isRunning }
         )
     }
-    @Volatile private var guildOrderJob: Job? = null
-    @Volatile private var guildOrderCooldownUntilMs: Long = 0L
-
-    fun startGuildOrders(maxOrders: Int = 8) {
-        if (gardenPaused || isHandlingCaptcha) {
-            Log.w(TAG, "Guild Orders ditolak: bot sedang sibuk (paused=$gardenPaused captcha=$isHandlingCaptcha)")
-            hud("⚠ guild orders ditolak, bot sibuk")
-            return
-        }
-        cancelAllActiveWork(cancelOrchestrator = false, cancelDaily = true, cancelOdin = true, cancelGuildOrder = true)
-        orchestrator.setPhase(BotPhase.GUILD_ORDERS)
-        gardenPaused = true
-        handler.removeCallbacks(gardenLoop)
-        guildOrderJob = scope.launch {
-            var res = GuildOrderRunner.GuildOrderResult(0, maxOrders, hitBlocker = false)
-            try {
-                val cfg = BotConfig.load(this@GardenService)
-                res = guildOrderRunner.run(
-                    maxOrders = maxOrders,
-                    allowBuyZeny = cfg.guildOrderBuyZeny,
-                    maxZenyPerOrder = cfg.guildOrderMaxZeny
-                )
-            } catch (_: kotlinx.coroutines.CancellationException) {
-                Log.d(TAG, "Guild Orders dihentikan oleh user (STOP)")
-            } catch (t: Throwable) {
-                Log.e(TAG, "Guild Orders crash: ${t.javaClass.simpleName}: ${t.message}")
-                hud("💥 guild orders error")
-                res = GuildOrderRunner.GuildOrderResult(0, maxOrders, hitBlocker = true)
-            } finally {
-                guildOrderJob = null
-                if (!isRunning) {
-                    gardenPaused = false
-                    orchestrator.setPhase(BotPhase.IDLE)
-                    Log.d(TAG, "=== GUILD ORDERS dihentikan (bot OFF) ===")
-                } else {
-                    try { carnivalScanner.invalidateCache() } catch (_: Throwable) {}
-                    // Jika sudah tuntas (8/8 maupun 0/0 karena sudah dikerjakan manual), tandai
-                    // selesai hari ini sampai reset 05:05 supaya Carnival tidak dibuka berulang kali.
-                    if (!res.hitBlocker && res.completed >= res.target) {
-                        BotConfig.markGuildOrdersDoneToday(this@GardenService)
-                        Log.d(TAG, "Guild Orders ditandai selesai hari ini (${res.completed}/${res.target})")
-                    } else if (res.hitBlocker || res.completed < res.target) {
-                        // Jika tidak tuntas semua atau ada blocker (Zeny habis / item drop),
-                        // beri cooldown 60 menit supaya orchestrator lanjut ke Daily/Garden.
-                        guildOrderCooldownUntilMs = System.currentTimeMillis() + 60 * 60_000L
-                    }
-                    markGardenActivity()
-                    gardenPaused = false
-                    handler.post {
-                        if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden = false)
-                    }
-                    Log.d(TAG, "=== GUILD ORDERS selesai (${res.completed}/${res.target}), evaluasi ulang ===")
-                }
-                floatingControl?.refreshState()
-            }
-        }
-    }
-
-    // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.RUN_GUILD_ORDER --ei max 1
-    private val guildOrderReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            val max = intent?.getIntExtra("max", 8) ?: 8
-            Log.d(TAG, "GUILD ORDER dipicu manual via broadcast (max=$max)")
-            startGuildOrders(max)
-        }
-    }
+    fun startGuildOrders(maxOrders: Int = 8) = jobCoordinator.startGuildOrders(maxOrders)
 
     // ── ODIN CHECK & BURN (fitur terpisah, bisa dibuang) ──────────────────
     private val odinManager by lazy {
@@ -468,20 +433,6 @@ class GardenService : AccessibilityService() {
             setFloatingPassThrough = { pass -> floatingControl?.setTouchPassThrough(pass) }
         )
     }
-    @Volatile private var odinBurnJob: Job? = null
-    @Volatile private var huntMonsterJob: Job? = null
-    // True saat Odin >= 8400 terdeteksi di START: gardening dijalankan dulu untuk menghabiskan
-    // stamina, lalu begitu INSUFFICIENT_STAMINA muncul langsung bakar Odin ke monster.
-    @Volatile private var odinDrainPending = false
-    @Volatile private var lastOdinStaminaCheckMs = 0L
-    @Volatile private var odinBurnCooldownUntilMs = 0L
-    @Volatile private var huntCooldownUntilMs = 0L
-    @Volatile private var atMonsterSpot = false
-    @Volatile private var lastStaminaHudCheckMs = 0L
-    @Volatile private var lastReadStamina: Int? = null
-    @Volatile private var lastReadStaminaMax: Int? = null
-    @Volatile private var lastHudOdin: Int? = null
-    @Volatile private var lastHudOdinMs = 0L
 
     /**
      * Jalankan pembakaran Odin ke monster (Recommended Training Points).
@@ -501,36 +452,36 @@ class GardenService : AccessibilityService() {
         )
     }
 
-    private val orchestrator by lazy {
+    private val orchestrator: BotOrchestrator by lazy {
         BotOrchestrator(
             loadSettings = { BotConfig.load(this) },
             readTopLeftHud = {
                 val res = odinManager.readTopLeftHud()
                 res.odin?.let {
-                    lastHudOdin = it
-                    lastHudOdinMs = System.currentTimeMillis()
+                    jobCoordinator.lastHudOdin = it
+                    jobCoordinator.lastHudOdinMs = System.currentTimeMillis()
                 }
                 res.stamina?.let {
-                    lastReadStamina = it.first
-                    lastReadStaminaMax = it.second
+                    jobCoordinator.lastReadStamina = it.first
+                    jobCoordinator.lastReadStaminaMax = it.second
                 }
                 res
             },
             readStaminaFromProfile = {
                 val s = odinManager.readStaminaFromProfile()
                 if (s != null) {
-                    lastReadStamina = s.first
-                    lastReadStaminaMax = s.second
+                    jobCoordinator.lastReadStamina = s.first
+                    jobCoordinator.lastReadStaminaMax = s.second
                 }
                 s
             },
             scanCarnival = { force -> carnivalScanner.scan(force) },
-            isOdinBurnInCooldown = { System.currentTimeMillis() < odinBurnCooldownUntilMs },
+            isOdinBurnInCooldown = { System.currentTimeMillis() < jobCoordinator.odinBurnCooldownUntilMs },
             isInGardenWindow = { screenAnalyzer.shouldGardenNow() },
             millisUntilNextGardenWindow = { screenAnalyzer.millisUntilNextWindow() },
-            isHuntInCooldown = { System.currentTimeMillis() < huntCooldownUntilMs },
-            isGuildOrdersInCooldown = { System.currentTimeMillis() < guildOrderCooldownUntilMs },
-            isDailyMissionInCooldown = { System.currentTimeMillis() < dailyMissionCooldownUntilMs },
+            isHuntInCooldown = { System.currentTimeMillis() < jobCoordinator.huntCooldownUntilMs },
+            isGuildOrdersInCooldown = { System.currentTimeMillis() < jobCoordinator.guildOrderCooldownUntilMs },
+            isDailyMissionInCooldown = { System.currentTimeMillis() < jobCoordinator.dailyMissionCooldownUntilMs },
             isGuildOrdersDoneToday = { dayKey -> BotConfig.isGuildOrdersDoneToday(this, dayKey) },
             isDailyMissionDoneToday = { dayKey -> BotConfig.isDailyMissionDoneToday(this, dayKey) },
             onTaskConfirmedDoneToday = { taskId, dayKey ->
@@ -544,10 +495,7 @@ class GardenService : AccessibilityService() {
             onPhaseChanged = { floatingControl?.refreshState() }
         )
     }
-    @Volatile private var orchestratorJob: Job? = null
-    @Volatile private var gardenAuxJob: Job? = null
-    @Volatile private var botStartJob: Job? = null
-    private val captchaSolver by lazy {
+    private val captchaSolver: CaptchaSolver by lazy {
         CaptchaSolver(
             context = this,
             scope = scope,
@@ -568,8 +516,8 @@ class GardenService : AccessibilityService() {
             findTemplateNear = { s, t, c, r, th, lbl -> screenAnalyzer.findTemplateNear(s, t, c, r, th, lbl) },
             onInterceptTriggered = {
                 loopGeneration++
-                gardenAuxJob?.cancel()
-                gardenAuxJob = null
+                jobCoordinator.gardenAuxJob?.cancel()
+                jobCoordinator.gardenAuxJob = null
                 isHandlingCaptcha = true
                 handler.removeCallbacks(gardenLoop)
             },
@@ -581,406 +529,58 @@ class GardenService : AccessibilityService() {
         )
     }
     @Volatile private var loopGeneration: Long = 0L
-    private var idleWakeupRunnable: Runnable? = null
+    private val jobCoordinator: ActivityJobCoordinator by lazy {
+        ActivityJobCoordinator(
+            service = this,
+            scope = scope,
+            handler = handler,
+            dailyMissionRunner = dailyMissionRunner,
+            guildOrderRunner = guildOrderRunner,
+            odinManager = odinManager,
+            carnivalScanner = carnivalScanner,
+            orchestrator = orchestrator,
+            captchaSolver = captchaSolver,
+            screenAnalyzer = screenAnalyzer,
+            weatherScanner = weatherScanner,
+            floatingControl = { floatingControl },
+            isRunning = { isRunning },
+            isHandlingCaptcha = { isHandlingCaptcha },
+            setHandlingCaptcha = { isHandlingCaptcha = it },
+            isGardenPaused = { gardenPaused },
+            setGardenPaused = { gardenPaused = it },
+            isOcrInProgress = { ocrInProgress },
+            setOcrInProgress = { ocrInProgress = it },
+            getLoopGeneration = { loopGeneration },
+            bumpLoopGeneration = { ++loopGeneration },
+            gardenLoop = { gardenLoop },
+            markGardenActivity = { markGardenActivity() },
+            hud = { text -> hud(text) },
+            reloadPlantSelection = { reloadPlantSelection() },
+            planAndNavigate = { allowFallback -> planAndNavigate(allowFallback) },
+            cityNavigator = { cityNavigator },
+            getCurrentCity = { currentCity },
+            setCurrentCity = { currentCity = it },
+            getCurrentPlantId = { currentPlantId },
+            setCurrentPlantId = { currentPlantId = it }
+        )
+    }
 
-    /**
-     * Satu koordinator pembatalan untuk seluruh job & timer aktif — menjamin tidak pernah ada
-     * dua fitur atau dua rantai gardenLoop yang berjalan bersamaan dan saling berebut tap layar.
-     */
     private fun cancelAllActiveWork(
         cancelOrchestrator: Boolean = true,
         cancelDaily: Boolean = true,
         cancelOdin: Boolean = true,
         cancelHunt: Boolean = true,
         cancelGuildOrder: Boolean = true
-    ) {
-        loopGeneration++
-        handler.removeCallbacks(gardenLoop)
-        idleWakeupRunnable?.let { handler.removeCallbacks(it) }
-        idleWakeupRunnable = null
-        gardenAuxJob?.cancel()
-        gardenAuxJob = null
-        botStartJob?.cancel()
-        botStartJob = null
-        captchaSolver.cancel()
-        if (cancelDaily) {
-            dailyMissionJob?.cancel()
-            dailyMissionJob = null
-        }
-        if (cancelOdin) {
-            odinBurnJob?.cancel()
-            odinBurnJob = null
-        }
-        if (cancelHunt) {
-            huntMonsterJob?.cancel()
-            huntMonsterJob = null
-        }
-        if (cancelGuildOrder) {
-            guildOrderJob?.cancel()
-            guildOrderJob = null
-        }
-        if (cancelOrchestrator) {
-            orchestratorJob?.cancel()
-            orchestratorJob = null
-        }
-        ocrInProgress = false
-    }
+    ) = jobCoordinator.cancelAllActiveWork(cancelOrchestrator, cancelDaily, cancelOdin, cancelHunt, cancelGuildOrder)
 
     fun startOdinBurn(
         staminaDeficit: Int? = null,
         monsterSlotIndex: Int = BotConfig.load(this).monsterSlotIndex
-    ) {
-        if (gardenPaused || isHandlingCaptcha) {
-            Log.w(TAG, "Odin burn ditolak: bot sedang sibuk (paused=$gardenPaused captcha=$isHandlingCaptcha)")
-            return
-        }
-        cancelAllActiveWork(cancelOrchestrator = false, cancelDaily = true, cancelOdin = true)
-        orchestrator.setPhase(BotPhase.BURN_ODIN)
-        gardenPaused = true
-        handler.removeCallbacks(gardenLoop)
-        odinBurnJob = scope.launch {
-            var lastOdin: Int? = null
-            var burned = 0
-            try {
-                val res = odinManager.burnOdin(
-                    staminaDeficit = staminaDeficit ?: lastReadStaminaMax,
-                    monsterSlotIndex = monsterSlotIndex
-                )
-                lastOdin = res.lastOdin
-                burned = res.burned
-            } catch (_: kotlinx.coroutines.CancellationException) {
-                Log.d(TAG, "Odin burn dihentikan oleh user (STOP)")
-            } catch (t: Throwable) {
-                Log.e(TAG, "Odin burn crash: ${t.javaClass.simpleName}: ${t.message}")
-                hud("💥 odin burn error")
-            } finally {
-                odinBurnJob = null
-                if (!isRunning) {
-                    gardenPaused = false
-                    orchestrator.setPhase(BotPhase.IDLE)
-                    Log.d(TAG, "=== ODIN BURN dihentikan (bot OFF) ===")
-                } else {
-                    val stillHigh = lastOdin != null && lastOdin >= BotConfig.load(this@GardenService).odinHighThreshold
-                    odinDrainPending = stillHigh
-                    // Pertahankan lastReadStaminaMax agar kapasitas stamina akun (mis. 4000) tetap diingat.
-                    lastReadStamina = null
-                    // Cegah loop ketat hanya jika burnOdin keluar tanpa berhasil membakar Odin (< 50).
-                    if (burned < 50) {
-                        odinBurnCooldownUntilMs = System.currentTimeMillis() + 120_000L
-                    }
-                    markGardenActivity()
-                    gardenPaused = false
-                    handler.post {
-                        if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden = false)
-                    }
-                    Log.d(TAG, "=== ODIN BURN selesai (lastOdin=$lastOdin, burned=$burned), evaluasi ulang ===")
-                }
-                floatingControl?.refreshState()
-            }
-        }
-    }
+    ) = jobCoordinator.startOdinBurn(staminaDeficit, monsterSlotIndex)
 
-    /**
-     * Evaluasi kondisi nyata (Odin, Stamina, Carnival) lalu jalankan fase berikutnya secara otomatis.
-     * Menjadi jantung loop 24/7 setelah START maupun setiap kali satu tugas selesai.
-     */
-    private fun launchOrchestratorDecide(isAlreadyAtGarden: Boolean = false) {
-        if (!isRunning || gardenPaused || isHandlingCaptcha) return
-        cancelAllActiveWork(cancelOrchestrator = true)
-        gardenPaused = true
-        orchestratorJob = scope.launch {
-            try {
-                val decision = orchestrator.decide(isAlreadyAtGarden, lastReadStamina, lastReadStaminaMax)
-                if (!isRunning) return@launch
-                when (decision) {
-                    is BotDecision.BurnOdin -> executeBurnOdinDecision(decision)
-                    is BotDecision.RunDailyMission -> executeDailyMissionDecision(decision)
-                    is BotDecision.RunGuildOrders -> executeGuildOrdersDecision(decision)
-                    is BotDecision.HuntMonster -> executeHuntDecision(decision)
-                    is BotDecision.StartGardening ->
-                        if (executeGardeningDecision(decision)) return@launch
-                    is BotDecision.IdleWait -> executeIdleWaitDecision(decision, isAlreadyAtGarden)
-                }
-            } catch (_: kotlinx.coroutines.CancellationException) {
-                gardenPaused = false
-            } catch (t: Throwable) {
-                Log.e(TAG, "BotOrchestrator error: ${t.javaClass.simpleName}: ${t.message}")
-                gardenPaused = false
-                if (isRunning) {
-                    handler.post { if (isRunning) handler.postDelayed(gardenLoop, 5000) }
-                }
-            } finally {
-                orchestratorJob = null
-                floatingControl?.refreshState()
-            }
-        }
-    }
+    private fun launchOrchestratorDecide(isAlreadyAtGarden: Boolean = false) =
+        jobCoordinator.launchOrchestratorDecide(isAlreadyAtGarden)
 
-    private suspend fun executeBurnOdinDecision(decision: BotDecision.BurnOdin) {
-        atMonsterSpot = false
-        odinDrainPending = decision.odin >= BotConfig.load(this@GardenService).odinHighThreshold
-        hud("🔥 isi stamina (${decision.stamCur}/${decision.stamMax}) via Odin")
-        gardenPaused = false
-        handler.post {
-            if (isRunning) {
-                startOdinBurn(
-                    staminaDeficit = decision.deficit,
-                    monsterSlotIndex = decision.monsterSlotIndex
-                )
-            }
-        }
-    }
-
-    private suspend fun executeDailyMissionDecision(decision: BotDecision.RunDailyMission) {
-        atMonsterSpot = false
-        try { odinManager.ensureAutoFightOff() } catch (_: Throwable) {}
-        orchestrator.setPhase(BotPhase.DAILY_MISSION)
-        gardenPaused = false
-        handler.post {
-            if (isRunning) startDailyMission(decision.remaining)
-        }
-    }
-
-    private suspend fun executeGuildOrdersDecision(decision: BotDecision.RunGuildOrders) {
-        atMonsterSpot = false
-        try { odinManager.ensureAutoFightOff() } catch (_: Throwable) {}
-        orchestrator.setPhase(BotPhase.GUILD_ORDERS)
-        gardenPaused = false
-        handler.post {
-            if (isRunning) startGuildOrders(decision.remaining)
-        }
-    }
-
-    private suspend fun executeHuntDecision(decision: BotDecision.HuntMonster) {
-        gardenPaused = false
-        handler.post {
-            if (isRunning) {
-                startHuntMonster(
-                    reason = decision.reason,
-                    durationMs = decision.durationMs,
-                    monsterSlotIndex = decision.monsterSlotIndex,
-                    waitForGardenWindow = decision.waitForGardenWindow
-                )
-            }
-        }
-    }
-
-    /** Return true bila alur berhenti di sini (navigasi gagal -> idle wait), false bila lanjut ke gardenLoop. */
-    private suspend fun executeGardeningDecision(decision: BotDecision.StartGardening): Boolean {
-        atMonsterSpot = false
-        odinDrainPending = decision.highOdin
-        orchestrator.setPhase(BotPhase.GARDENING)
-        val navOk = navigateToGardenIfNeeded(decision)
-        if (decision.needsNavigate && !navOk && isRunning) {
-            // Jangan pernah jalankan gardenLoop di map monster kalau navigasi gagal.
-            orchestrator.setPhase(BotPhase.IDLE_WAIT)
-            hud("⚠ gagal ke kebun, ulang 30d")
-            gardenPaused = false
-            val wake = Runnable {
-                if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden = false)
-            }
-            idleWakeupRunnable = wake
-            handler.postDelayed(wake, 30_000L)
-            return true
-        }
-        if (isRunning) {
-            markGardenActivity()
-            gardenPaused = false
-            handler.post {
-                if (isRunning) handler.postDelayed(gardenLoop, 2000)
-            }
-        } else {
-            gardenPaused = false
-        }
-        return false
-    }
-
-    private suspend fun navigateToGardenIfNeeded(decision: BotDecision.StartGardening): Boolean {
-        var navOk = true
-        if (decision.needsNavigate && isRunning) {
-            navOk = false
-            try {
-                odinManager.ensureAutoFightOff()
-                currentCity = null
-                currentPlantId = null
-                reloadPlantSelection()
-                if (weatherScanner.shouldScan() && isRunning) {
-                    hud("🌦 scan cuaca dulu...")
-                    weatherScanner.scan()
-                }
-                for (navTry in 1..2) {
-                    if (!isRunning) break
-                    navOk = planAndNavigate(allowFallback = true)
-                    if (navOk) break
-                    if (navTry < 2 && isRunning) {
-                        Log.w(TAG, "navigasi ke kebun gagal (percobaan $navTry/2) -> tutup panel & coba lagi")
-                        try { cityNavigator.closePanels() } catch (_: Throwable) {}
-                        kotlinx.coroutines.delay(3000)
-                    }
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "navigasi ke kebun gagal: ${t.message}")
-                navOk = false
-            }
-        }
-        return navOk
-    }
-
-    private suspend fun executeIdleWaitDecision(decision: BotDecision.IdleWait, isAlreadyAtGarden: Boolean) {
-        orchestrator.setPhase(BotPhase.IDLE_WAIT)
-        hud("⏳ ${decision.reason} (${decision.waitMs / 1000}s)")
-        gardenPaused = false
-        val wake = Runnable {
-            if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden)
-        }
-        idleWakeupRunnable = wake
-        handler.postDelayed(wake, decision.waitMs)
-    }
-
-    private fun startHuntMonster(
-        reason: String,
-        durationMs: Long,
-        monsterSlotIndex: Int,
-        waitForGardenWindow: Boolean
-    ) {
-        if (gardenPaused || isHandlingCaptcha) {
-            Log.w(TAG, "Hunt monster ditolak: bot sedang sibuk (paused=$gardenPaused captcha=$isHandlingCaptcha)")
-            return
-        }
-        cancelAllActiveWork(cancelOrchestrator = false, cancelDaily = true, cancelOdin = true, cancelHunt = true)
-        orchestrator.setPhase(BotPhase.HUNT_MONSTER)
-        gardenPaused = true
-        huntMonsterJob = scope.launch {
-            var ok = false
-            try {
-                ok = odinManager.huntMonsters(
-                    durationMs = durationMs,
-                    monsterSlotIndex = monsterSlotIndex,
-                    alreadyAtSpot = atMonsterSpot,
-                    reason = reason,
-                    shouldStop = {
-                        !isRunning || orchestrator.hasDayRolledOver() ||
-                            (waitForGardenWindow &&
-                                (screenAnalyzer.shouldGardenNow() || screenAnalyzer.millisUntilNextWindow() <= BotOrchestrator.HUNT_RETURN_LEAD_MS))
-                    }
-                )
-            } catch (_: kotlinx.coroutines.CancellationException) {
-                Log.d(TAG, "Hunt monster dihentikan oleh user (STOP)")
-            } catch (t: Throwable) {
-                Log.e(TAG, "Hunt monster crash: ${t.javaClass.simpleName}: ${t.message}")
-                hud("💥 hunt monster error")
-            } finally {
-                huntMonsterJob = null
-                if (!isRunning) {
-                    atMonsterSpot = false
-                    gardenPaused = false
-                    orchestrator.setPhase(BotPhase.IDLE)
-                    Log.d(TAG, "=== HUNT MONSTER dihentikan (bot OFF) ===")
-                } else {
-                    if (ok) {
-                        atMonsterSpot = !waitForGardenWindow
-                    } else {
-                        atMonsterSpot = false
-                        huntCooldownUntilMs = System.currentTimeMillis() + 120_000L
-                    }
-                    lastReadStamina = null
-                    markGardenActivity()
-                    gardenPaused = false
-                    handler.post {
-                        if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden = false)
-                    }
-                    Log.d(TAG, "=== HUNT MONSTER selesai (ok=$ok, atMonsterSpot=$atMonsterSpot), evaluasi ulang ===")
-                }
-                floatingControl?.refreshState()
-            }
-        }
-    }
-
-    // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.BURN_ODIN
-    private val odinTestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            Log.d(TAG, "ODIN BURN dipicu manual via broadcast")
-            startOdinBurn()
-        }
-    }
-    // Trigger test via ADB: adb shell am broadcast -a com.roxgarden.SCAN_WEATHER
-    private val weatherTestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            Log.d(TAG, "WEATHER scan dipicu manual via broadcast")
-            gardenPaused = true
-            handler.removeCallbacks(gardenLoop)
-            scope.launch {
-                try {
-                    reloadPlantSelection()
-                    weatherScanner.scan()
-                    planAndNavigate()
-                } finally {
-                    gardenPaused = false
-                    handler.post { handler.postDelayed(gardenLoop, 6000) }
-                }
-            }
-        }
-    }
-    // Test navigasi: adb shell am broadcast -a com.roxgarden.NAV_BOOST [--es plant cactus] [--es city Morroc]
-    private val navTestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            reloadPlantSelection()
-            val plantId = intent?.getStringExtra("plant")
-            val cityArg = intent?.getStringExtra("city")
-            gardenPaused = true
-            handler.removeCallbacks(gardenLoop)
-            scope.launch {
-                try {
-                    if (plantId != null) {
-                        val plant = PlantCatalog.byId(plantId) ?: run {
-                            Log.w(TAG, "NAV_BOOST: plant '$plantId' tidak ada di katalog"); return@launch
-                        }
-                        val city = cityArg ?: plant.cities.firstOrNull() ?: run {
-                            Log.w(TAG, "NAV_BOOST: '$plantId' tak punya kota"); return@launch
-                        }
-                        Log.d(TAG, "NAV_BOOST manual → '${plant.displayName}' @ '$city'")
-                        if (cityNavigator.navigateTo(plant, city)) { currentPlantId = plant.id; currentCity = city }
-                    } else {
-                        planAndNavigate()
-                    }
-                } finally {
-                    gardenPaused = false
-                    handler.post { handler.postDelayed(gardenLoop, 6000) }
-                }
-            }
-        }
-    }
-    // Test watchdog nyangkut TANPA menunggu 5 menit:
-    //   adb shell am broadcast -a com.roxgarden.STUCK_TEST
-    private val stuckTestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            Log.d(TAG, "STUCK_TEST: paksa pemulihan navigasi sekarang")
-            lastGardenActivityMs = System.currentTimeMillis() - GARDEN_STUCK_MS - 1000
-            recoverStuckNavigation(gardenLoop)
-        }
-    }
-    // Test panel kanan (skill ↔ menu) TANPA pindah map:
-    //   adb shell am broadcast -a com.roxgarden.PANEL_TEST
-    private val panelTestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            syncDisplayForTestBroadcast()
-            gardenPaused = true
-            handler.removeCallbacks(gardenLoop)
-            scope.launch {
-                try {
-                    val ok = cityNavigator.ensureLifeMenuOpen()
-                    Log.d(TAG, "PANEL_TEST hasil: ${if (ok) "panel menu SIAP (Life terlihat)" else "GAGAL buka panel menu"}")
-                } finally {
-                    gardenPaused = false
-                    handler.post { handler.postDelayed(gardenLoop, 6000) }
-                }
-            }
-        }
-    }
     // ──────────────────────────────────────────────────────────────────────
 
     // Hint angka dari teks popup captcha (dibaca dari area status yang lebih luas)
@@ -1099,33 +699,9 @@ class GardenService : AccessibilityService() {
                 )
             }
         }, 15000)
-        // ── WEATHER SCAN test trigger (removable) ──
-        val wf = IntentFilter("com.roxgarden.SCAN_WEATHER")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(weatherTestReceiver, wf, Context.RECEIVER_EXPORTED)
-        else registerReceiver(weatherTestReceiver, wf)
-        // ── CITY NAV test trigger (removable) ──
-        val nf = IntentFilter("com.roxgarden.NAV_BOOST")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(navTestReceiver, nf, Context.RECEIVER_EXPORTED)
-        else registerReceiver(navTestReceiver, nf)
-        val pf = IntentFilter("com.roxgarden.PANEL_TEST")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(panelTestReceiver, pf, Context.RECEIVER_EXPORTED)
-        else registerReceiver(panelTestReceiver, pf)
-        val sf = IntentFilter("com.roxgarden.STUCK_TEST")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(stuckTestReceiver, sf, Context.RECEIVER_EXPORTED)
-        else registerReceiver(stuckTestReceiver, sf)
-        // ── DAILY MISSION test trigger (removable) ──
-        val df = IntentFilter("com.roxgarden.DAILY_MISSION")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(dailyMissionReceiver, df, Context.RECEIVER_EXPORTED)
-        else registerReceiver(dailyMissionReceiver, df)
-        // ── ODIN BURN test trigger (removable) ──
-        val of = IntentFilter("com.roxgarden.BURN_ODIN")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(odinTestReceiver, of, Context.RECEIVER_EXPORTED)
-        else registerReceiver(odinTestReceiver, of)
-        // ── GUILD ORDER test trigger (removable) ──
-        val gf = IntentFilter("com.roxgarden.RUN_GUILD_ORDER")
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(guildOrderReceiver, gf, Context.RECEIVER_EXPORTED)
-        else registerReceiver(guildOrderReceiver, gf)
-        // ───────────────────────────────────────
+        // Semua receiver test/ADB trigger diregistrasi lewat ServiceReceiverRegistry
+        // (Extract Class) — urutan, action, dan RECEIVER_EXPORTED identik.
+        receiverRegistry.registerAll()
     }
 
     private fun initOcr() {
@@ -1219,15 +795,7 @@ class GardenService : AccessibilityService() {
         cancelAllActiveWork()
         orchestrator.setPhase(BotPhase.IDLE)
         carnivalScanner.invalidateCache()
-        odinDrainPending = false
-        odinBurnCooldownUntilMs = 0L
-        huntCooldownUntilMs = 0L
-        atMonsterSpot = false
-        lastStaminaHudCheckMs = 0L
-        lastReadStamina = null
-        lastReadStaminaMax = null
-        lastHudOdin = null
-        lastHudOdinMs = 0L
+        jobCoordinator.resetSessionState(resetOdinDrain = true)
         silentNavFailStreak = 0
         rootTouch.close()
         handler.removeCallbacks(gardenLoop)
@@ -1288,14 +856,7 @@ class GardenService : AccessibilityService() {
         isHandlingCaptcha = false
         consecutiveFails = 0
         captureFailStreak = 0
-        odinBurnCooldownUntilMs = 0L
-        huntCooldownUntilMs = 0L
-        atMonsterSpot = false
-        lastStaminaHudCheckMs = 0L
-        lastReadStamina = null
-        lastReadStaminaMax = null
-        lastHudOdin = null
-        lastHudOdinMs = 0L
+        jobCoordinator.resetSessionState(resetOdinDrain = false)
         silentNavFailStreak = 0
         markGardenActivity()   // mulai hitungan watchdog dari sekarang
         captureDeadNotified = false
@@ -1314,7 +875,7 @@ class GardenService : AccessibilityService() {
         // menavigasikan karakter balik ke kebun, lalu menjadwalkan gardenLoop. Jadi cabang
         // "belum selesai" TIDAK memposting loop di sini — kalau keduanya memposting, akan
         // ada dua rantai loop berjalan bersamaan.
-        botStartJob = scope.launch {
+        jobCoordinator.botStartJob = scope.launch {
             // Tunggu sebentar sampai OCR siap sebelum membaca angka Odin / cek Daily.
             val ocrWaitStart = System.currentTimeMillis()
             while (!ocrReady && System.currentTimeMillis() - ocrWaitStart < 6000L) {
@@ -1347,13 +908,9 @@ class GardenService : AccessibilityService() {
 
     // ── WATCHDOG NAVIGASI ──────────────────────────────────────────────────
 
-    private fun markGardenActivity() { lastGardenActivityMs = System.currentTimeMillis() }
+    private fun markGardenActivity() { watchdog.markActivity() }
 
-    private fun gardenStuckTooLong(): Boolean {
-        val last = lastGardenActivityMs
-        if (last == 0L) return false   // belum pernah aktif (baru START) → jangan langsung memaksa
-        return System.currentTimeMillis() - last > GARDEN_STUCK_MS
-    }
+    private fun gardenStuckTooLong(): Boolean = watchdog.isStuckTooLong()
 
     /** Ke mana harus kembali saat nyangkut: rencana boost → kota tempat berdiri → lokasi terakhir → prioritas tertinggi. */
     private suspend fun stuckRecoveryTarget(): GardenPlanner.Choice? {
@@ -1375,38 +932,7 @@ class GardenService : AccessibilityService() {
     }
 
     private fun recoverStuckNavigation(loop: Runnable) {
-        val idleMin = (System.currentTimeMillis() - lastGardenActivityMs) / 60_000
-        Log.w(TAG, "WATCHDOG: ${idleMin} menit tanpa aktivitas kebun padahal di dalam window → paksa navigasi ulang")
-        gardenPaused = true
-        handler.removeCallbacks(loop)
-        markGardenActivity()   // reset SEKARANG: kalau pemulihan gagal, tunggu 5 menit lagi (jangan spam)
-        val gen = ++loopGeneration
-        gardenAuxJob?.cancel()
-        gardenAuxJob = scope.launch {
-            try {
-                reloadPlantSelection()
-                val target = stuckRecoveryTarget()
-                if (target == null) {
-                    Log.w(TAG, "WATCHDOG: tidak ada tanaman terpilih — tidak bisa memulihkan")
-                    return@launch
-                }
-                // force = true: kotanya mungkin SUDAH benar; yang salah posisi karakter. Tanpa force,
-                // navigateTo cuma bilang "sudah di kota ini" lalu diam.
-                val ok = cityNavigator.navigateTo(target.plant, target.city, force = true)
-                if (ok) {
-                    currentPlantId = target.plant.id; currentCity = target.city
-                    Log.d(TAG, "WATCHDOG: navigasi ulang BERHASIL → '${target.plant.displayName}' @ '${target.city}'")
-                } else {
-                    Log.w(TAG, "WATCHDOG: navigasi ulang GAGAL — dicoba lagi 5 menit lagi")
-                }
-            } finally {
-                markGardenActivity()
-                gardenPaused = false
-                if (isRunning && gen == loopGeneration) {
-                    handler.post { if (isRunning && gen == loopGeneration) handler.postDelayed(loop, 5000) }
-                }
-            }
-        }
+        watchdog.recoverStuckNavigation(loop)
     }
 
     /** Pilih (plant,city) by prioritas; navigasi kalau beda dari lokasi sekarang. Return true kalau benar-benar pindah. */
@@ -1474,13 +1000,7 @@ class GardenService : AccessibilityService() {
         floatingControl?.hide()
         debugOverlay?.hide()
         botHud?.hide()
-        try { unregisterReceiver(weatherTestReceiver) } catch (_: Throwable) {}  // WEATHER (removable)
-        try { unregisterReceiver(navTestReceiver) } catch (_: Throwable) {}      // CITY NAV (removable)
-        try { unregisterReceiver(panelTestReceiver) } catch (_: Throwable) {}    // CITY NAV (removable)
-        try { unregisterReceiver(stuckTestReceiver) } catch (_: Throwable) {}    // CITY NAV (removable)
-        try { unregisterReceiver(dailyMissionReceiver) } catch (_: Throwable) {}  // DAILY MISSION (removable)
-        try { unregisterReceiver(odinTestReceiver) } catch (_: Throwable) {}      // ODIN BURN (removable)
-        try { unregisterReceiver(guildOrderReceiver) } catch (_: Throwable) {}    // GUILD ORDER (removable)
+        receiverRegistry.unregisterAll()
         // Shell root persisten hidup selama service — tanpa ini prosesnya menggantung setelah
         // service mati (dan `su` yatim tetap memegang fd).
         screenCapturer.destroy()
@@ -1611,16 +1131,16 @@ class GardenService : AccessibilityService() {
             setOcrInProgress = { ocrInProgress = it },
             isDebugOverlayShowing = { debugOverlay?.isShowing == true },
             getLoopGeneration = { loopGeneration },
-            setAuxJob = { gardenAuxJob = it },
-            cancelAuxJob = { gardenAuxJob?.cancel(); gardenAuxJob = null },
+            setAuxJob = { jobCoordinator.gardenAuxJob = it },
+            cancelAuxJob = { jobCoordinator.gardenAuxJob?.cancel(); jobCoordinator.gardenAuxJob = null },
             getCaptureFailStreak = { captureFailStreak },
             setCaptureFailStreak = { captureFailStreak = it },
             isCaptureDeadNotified = { captureDeadNotified },
             setCaptureDeadNotified = { captureDeadNotified = it },
             onNotifyCaptureDead = { notifyCaptureDead() },
-            getLastReadStamina = { lastReadStamina },
-            getHuntCooldownUntilMs = { huntCooldownUntilMs },
-            isOdinDrainPending = { odinDrainPending },
+            getLastReadStamina = { jobCoordinator.lastReadStamina },
+            getHuntCooldownUntilMs = { jobCoordinator.huntCooldownUntilMs },
+            isOdinDrainPending = { jobCoordinator.odinDrainPending },
             onResetConsecutiveFails = { consecutiveFails = 0 },
             onMarkGardenActivity = { markGardenActivity() },
             isGardenStuckTooLong = { gardenStuckTooLong() },
@@ -1652,12 +1172,12 @@ class GardenService : AccessibilityService() {
             onCaptchaStatusHint = { h -> captchaStatusHint = h },
             onInvalidateRootDisplay = { screenCapturer.invalidateRootDisplay() },
             getNoopTapStreak = { harvestRunner.noopTapStreak },
-            isOdinDrainPending = { odinDrainPending },
-            getLastReadStamina = { lastReadStamina },
-            getLastStaminaHudCheckMs = { lastStaminaHudCheckMs },
-            setLastStaminaHudCheckMs = { lastStaminaHudCheckMs = it },
-            onHudOdinRead = { odin, nowMs -> lastHudOdin = odin; lastHudOdinMs = nowMs },
-            onHudStaminaRead = { cur, max -> lastReadStamina = cur; lastReadStaminaMax = max },
+            isOdinDrainPending = { jobCoordinator.odinDrainPending },
+            getLastReadStamina = { jobCoordinator.lastReadStamina },
+            getLastStaminaHudCheckMs = { jobCoordinator.lastStaminaHudCheckMs },
+            setLastStaminaHudCheckMs = { jobCoordinator.lastStaminaHudCheckMs = it },
+            onHudOdinRead = { odin, nowMs -> jobCoordinator.lastHudOdin = odin; jobCoordinator.lastHudOdinMs = nowMs },
+            onHudStaminaRead = { cur, max -> jobCoordinator.lastReadStamina = cur; jobCoordinator.lastReadStaminaMax = max },
             onHud = { text -> hud(text) }
         )
     }
