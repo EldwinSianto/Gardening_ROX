@@ -6,7 +6,9 @@ import com.roxgarden.ocr.OcrProcessor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import com.roxgarden.core.HudTopLeftReading
 import com.roxgarden.core.ScreenId
+import com.roxgarden.core.StaminaRules
 import com.roxgarden.core.UiScreenGraph
 
 /**
@@ -34,11 +36,6 @@ import com.roxgarden.core.UiScreenGraph
  *        ATAU Odin mencapai 0).
  *      - Matikan auto-fight sebelum kembali ke gardening / Daily Mission.
  */
-data class HudTopLeftReading(
-    val odin: Int?,
-    val stamina: Pair<Int, Int>?
-)
-
 data class BurnResult(
     val lastOdin: Int?,
     val burned: Int
@@ -64,10 +61,10 @@ class OdinManager(
         // Ambang minimal untuk mulai membakar Odin demi mengisi stamina.
         const val ODIN_MIN_FOR_BURN = 10
         const val ODIN_MAX = 10000
-        const val STAMINA_FULL_MARGIN = 100
+        const val STAMINA_FULL_MARGIN = StaminaRules.STAMINA_FULL_MARGIN
 
         fun isStaminaFull(cur: Int, max: Int, margin: Int = STAMINA_FULL_MARGIN): Boolean =
-            cur >= (max - margin).coerceAtLeast(1)
+            StaminaRules.isStaminaFull(cur, max, margin)
 
         // Kotak crop angka Odin tepat di bawah ikon Odin kiri-atas.
         // Terukur di frame kanonik 1280×720: "9329" berada di tengah (280..360, 68..110);

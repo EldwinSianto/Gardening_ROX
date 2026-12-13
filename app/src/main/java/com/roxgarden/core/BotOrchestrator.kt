@@ -2,10 +2,6 @@ package com.roxgarden.core
 
 import android.util.Log
 import kotlinx.coroutines.delay
-import com.roxgarden.daily.CarnivalSnapshot
-import com.roxgarden.daily.CarnivalTaskId
-import com.roxgarden.daily.HudTopLeftReading
-import com.roxgarden.daily.OdinManager
 
 enum class BotPhase(val badge: String) {
     IDLE("IDLE"),
@@ -125,7 +121,7 @@ class BotOrchestrator(
         if (cfg.enableOdinBurn && !isOdinBurnInCooldown() &&
             odin != null && odin >= cfg.odinMinBurn &&
             effectiveStam != null &&
-            !OdinManager.isStaminaFull(effectiveStam.first, effectiveStam.second, cfg.staminaFullMargin)) {
+            !StaminaRules.isStaminaFull(effectiveStam.first, effectiveStam.second, cfg.staminaFullMargin)) {
             val deficit = (effectiveStam.second - effectiveStam.first).coerceAtLeast(0)
             Log.d(TAG, "DECIDE -> BURN_ODIN (stam=${effectiveStam.first}/${effectiveStam.second}, odin=$odin)")
             return BotDecision.BurnOdin(
@@ -192,7 +188,7 @@ class BotOrchestrator(
         // Prioritas 4: Gardening memakai sisa stamina, atau Hunt Sela saat luar window G1/G2 / stamina+Odin habis.
         if (cfg.enableGardening) {
             if (effectiveStam != null &&
-                effectiveStam.first < OdinManager.STAMINA_EMPTY_THRESHOLD &&
+                effectiveStam.first < StaminaRules.STAMINA_EMPTY_THRESHOLD &&
                 (odin == null || odin < cfg.odinMinBurn)) {
                 if (cfg.enableIdleHunt && !isHuntInCooldown()) {
                     Log.d(TAG, "DECIDE -> HUNT_MONSTER (stamina=${effectiveStam.first} & odin=${odin ?: 0} habis)")
