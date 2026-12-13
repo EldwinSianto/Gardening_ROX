@@ -73,6 +73,7 @@ class UiScreenGraphTest {
             ScreenId.RETURN_CHALLENGE to "return event total logins challenge quest return pass return to battle and win great rewards",
             ScreenId.KAFRA_PLUS to "kafra plus kafra vip sweet encouragement heartfelt wish special connection view privilege",
             ScreenId.AMAZING_EVENTS to "novice giving back rewards daily diamonds novice chest instantly unlock",
+            ScreenId.FROSTBOUND_EVENT to "frostbound exploration winter fortune drop rate snowland news repair the sleigh snowland quest snow shop",
             ScreenId.PACK_COLLECTION to "activity overview growth support pack match preparation pack permanent limited purchase",
             ScreenId.FRIENDS_PANEL to "friends search friends list recent contacts starred friends request list blocked list",
             ScreenId.MAIL_PANEL to "mail system 3/3 1202 update notice validity:5d the rox team claimed",
@@ -219,5 +220,48 @@ class UiScreenGraphTest {
         assertTrue(UiScreenGraph.isUnknownModalState(hpBarVisible = false, isDarkScreen = false, hasPinkClose = false, nonChatLower = "super brand new 2027 event shop 70% off"))
         // 5. Ada tombol X pink + HP bar tertutup -> terdeteksi walau ada sebagian teks HUD
         assertTrue(UiScreenGraph.isUnknownModalState(hpBarVisible = false, isDarkScreen = false, hasPinkClose = true, nonChatLower = "quest party"))
+    }
+
+    // Teks disalin dari screenshot live MuMu 2026-12-13, hanya bagian di luar pita chat.
+    @Test
+    fun frostboundEventPageIsNotMistakenForHud() {
+        val winterFortuneTab = "11:16 17ms 24973622/24973622 season carnival academy morroc ch 1 frostbound exploration " +
+            "2229 winter fortune drop rate 2.5% 10% 0.025% snowland news repair the sleigh snowland quest " +
+            "0.024% win rate blue bell wish box snow shop"
+        // Label tab yang sedang aktif tampil di pita pink bertumpuk lonceng, jadi bisa luput dari OCR.
+        val activeTabUnread = winterFortuneTab.replace("winter fortune ", "")
+        val snowShopTab = "11:16 17ms morroc ch 1 frostbound advanced shop normal shop winter fortune snowland news " +
+            "exchange remain: 1 repair the sleigh snowland quest"
+        for (text in listOf(winterFortuneTab, activeTabUnread, snowShopTab)) {
+            assertEquals(text, ScreenId.FROSTBOUND_EVENT, UiScreenGraph.identify(text).screen)
+            assertTrue(UiScreenGraph.isStuckPanel(text))
+            // Judulnya memuat "frostbound", label yang juga ada di toolbar HUD. Kalau dikira toolbar,
+            // bot men-tap tombol toggle di atas halaman yang punya tombol beli diamond.
+            assertFalse(UiScreenGraph.isTopToolbarExpandedOnHud(text))
+        }
+
+        // Tombol X dulu; Back hanya cadangan kalau halamannya masih terbaca terbuka sesudah itu.
+        val exit = UiScreenGraph.shortestExitPath(ScreenId.FROSTBOUND_EVENT)
+        assertEquals(1, exit.size)
+        assertTrue(exit[0].action is UiAction.TapFrac)
+        assertEquals(UiAction.PressBack, UiScreenGraph.fallbackCloseAction(ScreenId.FROSTBOUND_EVENT))
+    }
+
+    @Test
+    fun hudWithFrostboundIconStaysHud() {
+        val hud = "11:18 18ms hp 24973622/24973622 exchange center season carnival academy handbook morroc ch 1 " +
+            "mvp top-up kingdom pass rewards reward retrieval frostbound exploration return challenge kafra-plus " +
+            "shopping carnival pack collection battle achievem. gardening snowy night savings gvg league " +
+            "quest [daily] sell fishing yield backpack guild mount skills wardrobe life companion pet"
+        val variants = listOf(
+            hud,
+            "$hud congratulations! someone obtained a costume from winter fortune",   // pita News di atas
+            "$hud [event] repair the sleigh go to snowland"                            // daftar quest kiri
+        )
+        for (text in variants) {
+            assertEquals(text, ScreenId.HUD_MAIN, UiScreenGraph.identify(text).screen)
+            assertTrue(UiScreenGraph.isTopToolbarExpandedOnHud(text))
+            assertFalse(UiScreenGraph.isStuckPanel(text))
+        }
     }
 }

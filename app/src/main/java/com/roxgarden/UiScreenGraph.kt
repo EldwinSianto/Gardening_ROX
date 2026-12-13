@@ -49,6 +49,7 @@ enum class ScreenId {
     KAFRA_PLUS,
     AMAZING_EVENTS,
     PACK_COLLECTION,
+    FROSTBOUND_EVENT,
     FRIENDS_PANEL,
     MAIL_PANEL,
     CAMERA_MODE,
@@ -770,6 +771,31 @@ object UiScreenGraph {
             closeEdges = listOf(
                 UiEdge(ScreenId.HUD_MAIN, UiAction.PressBack),
                 UiEdge(ScreenId.HUD_MAIN, UiAction.TapFrac(0.922f, 0.148f, "PackCol:x"))
+            )
+        ),
+        // Halaman event Frostbound Exploration (ada tombol "Open x1/x5" yang membelanjakan diamond).
+        // Tanpa node ini halamannya terbaca HUD_MAIN gara-gara menu "Snowland Quest" memuat "quest",
+        // sehingga bot terus men-tap di atasnya (terjadi live di MuMu 2026-12-13).
+        // Penandanya sengaja PASANGAN label menu kiri, yang tampil di semua tab:
+        //   - "frostbound" tidak boleh dipakai, itu juga label ikon di toolbar HUD.
+        //   - Satu label saja bisa muncul di pita News atau daftar quest saat HUD sebenarnya bersih.
+        //   - Tiga pasangan, supaya label tab aktif (bertumpuk hiasan lonceng) boleh luput dari OCR.
+        //   - "Current Prize" dan "Skip Animation" ada di y > CHAT_TOP_FRAC, jadi tak pernah terbaca.
+        // X didahulukan karena Back di HUD memunculkan dialog keluar game; Back hanya dipakai kalau
+        // halamannya masih terbaca terbuka. Posisi X diukur dari screenshot, BELUM diuji tap live.
+        ScreenNode(
+            id = ScreenId.FROSTBOUND_EVENT,
+            priority = 50,
+            markers = emptyList(),
+            allWordCombos = listOf(
+                listOf("winter fortune", "snow shop"),
+                listOf("winter fortune", "snowland"),
+                listOf("snow shop", "snowland")
+            ),
+            isRecoverablePanel = true,
+            closeEdges = listOf(
+                UiEdge(ScreenId.HUD_MAIN, UiAction.TapFrac(0.948f, 0.140f, "Frostbound:x")),
+                UiEdge(ScreenId.HUD_MAIN, UiAction.PressBack)
             )
         ),
         ScreenNode(
