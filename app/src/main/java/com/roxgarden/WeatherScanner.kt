@@ -104,6 +104,44 @@ class WeatherScanner(
         private const val WEATHER_Y1 = 0.100f
         private const val WEATHER_X2 = 0.970f
         private const val WEATHER_Y2 = 0.210f
+
+        /**
+         * Inti pencarian SSD, dipisah dari Bitmap supaya bisa diuji di JVM (Bitmap di unit test
+         * cuma stub). Kandidat: dx = [rl]..[maxDx], dy = [rt]..[maxDy], langkah 2 piksel.
+         *
+         * Mengembalikan Triple(bestSsd, bestDx, bestDy). Kalau ada beberapa posisi dengan SSD sama,
+         * yang menang adalah yang PERTAMA menurut urutan scan (baris dulu, lalu kolom). bestSsd
+         * harus SSD minimum yang sebenarnya walau tidak ada yang cocok: angka itu ditulis ke log
+         * dan dipakai untuk kalibrasi ambang.
+         */
+        internal fun searchBestSsd(
+            screenPx: IntArray, sw: Int,
+            tmplPx: IntArray, tw: Int, th: Int,
+            rl: Int, rt: Int, maxDx: Int, maxDy: Int
+        ): Triple<Long, Int, Int> {
+            var bestSsd = Long.MAX_VALUE
+            var bestDx = -1; var bestDy = -1
+            val step = 2
+
+            for (dy in rt..maxDy step step) {
+                for (dx in rl..maxDx step step) {
+                    var ssd = 0L
+                    outer@ for (ty in 0 until th step step) {
+                        for (tx in 0 until tw step step) {
+                            val sp = screenPx[(dy + ty) * sw + (dx + tx)]
+                            val tp = tmplPx[ty * tw + tx]
+                            val dr = (sp shr 16 and 0xff) - (tp shr 16 and 0xff)
+                            val dg = (sp shr 8  and 0xff) - (tp shr 8  and 0xff)
+                            val db = (sp        and 0xff) - (tp        and 0xff)
+                            ssd += (dr * dr + dg * dg + db * db).toLong()
+                            if (ssd >= bestSsd) break@outer
+                        }
+                    }
+                    if (ssd < bestSsd) { bestSsd = ssd; bestDx = dx; bestDy = dy }
+                }
+            }
+            return Triple(bestSsd, bestDx, bestDy)
+        }
     }
 
     // Configurable — nanti bisa di-map per tanaman
@@ -140,27 +178,8 @@ class WeatherScanner(
         val tmplPx = IntArray(tw * th)
         tmpl.getPixels(tmplPx, 0, tw, 0, 0, tw, th)
 
-        var bestSsd = Long.MAX_VALUE
-        var bestDx = -1; var bestDy = -1
-        val step = 2
-
-        for (dy in 0..maxDy step step) {
-            for (dx in 0..maxDx step step) {
-                var ssd = 0L
-                outer@ for (ty in 0 until th step step) {
-                    for (tx in 0 until tw step step) {
-                        val sp = screenPx[(dy + ty) * sw + (dx + tx)]
-                        val tp = tmplPx[ty * tw + tx]
-                        val dr = (sp shr 16 and 0xff) - (tp shr 16 and 0xff)
-                        val dg = (sp shr 8  and 0xff) - (tp shr 8  and 0xff)
-                        val db = (sp        and 0xff) - (tp        and 0xff)
-                        ssd += (dr * dr + dg * dg + db * db).toLong()
-                        if (ssd >= bestSsd) break@outer
-                    }
-                }
-                if (ssd < bestSsd) { bestSsd = ssd; bestDx = dx; bestDy = dy }
-            }
-        }
+        val step = 2   // sama dengan langkah di searchBestSsd
+        val (bestSsd, bestDx, bestDy) = searchBestSsd(screenPx, sw, tmplPx, tw, th, 0, 0, maxDx, maxDy)
         if (bestDx < 0) return null
         val sampledPx = ((tw + step - 1) / step) * ((th + step - 1) / step)
         val avgSsd = bestSsd.toDouble() / sampledPx
