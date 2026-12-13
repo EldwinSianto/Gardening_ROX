@@ -113,34 +113,79 @@ class WeatherScanner(
          * yang menang adalah yang PERTAMA menurut urutan scan (baris dulu, lalu kolom). bestSsd
          * harus SSD minimum yang sebenarnya walau tidak ada yang cocok: angka itu ditulis ke log
          * dan dipakai untuk kalibrasi ambang.
+         *
+         * Ada seed pass (grid kasar lalu refine) supaya cepat dapat batas atas yang bagus. Posisi
+         * bagus yang ditemukan lebih dulu membuat kandidat lain berhenti menghitung lebih awal;
+         * hasil tetap identik karena scan utama tetap memeriksa semua kandidat dengan batas awal
+         * bound + 1.
          */
         internal fun searchBestSsd(
             screenPx: IntArray, sw: Int,
             tmplPx: IntArray, tw: Int, th: Int,
             rl: Int, rt: Int, maxDx: Int, maxDy: Int
         ): Triple<Long, Int, Int> {
-            var bestSsd = Long.MAX_VALUE
-            var bestDx = -1; var bestDy = -1
-            val step = 2
+            if (maxDx < rl || maxDy < rt) return Triple(Long.MAX_VALUE, -1, -1)
 
-            for (dy in rt..maxDy step step) {
-                for (dx in rl..maxDx step step) {
-                    var ssd = 0L
-                    outer@ for (ty in 0 until th step step) {
-                        for (tx in 0 until tw step step) {
-                            val sp = screenPx[(dy + ty) * sw + (dx + tx)]
-                            val tp = tmplPx[ty * tw + tx]
-                            val dr = (sp shr 16 and 0xff) - (tp shr 16 and 0xff)
-                            val dg = (sp shr 8  and 0xff) - (tp shr 8  and 0xff)
-                            val db = (sp        and 0xff) - (tp        and 0xff)
-                            ssd += (dr * dr + dg * dg + db * db).toLong()
-                            if (ssd >= bestSsd) break@outer
-                        }
-                    }
-                    if (ssd < bestSsd) { bestSsd = ssd; bestDx = dx; bestDy = dy }
+            // Seed pass: grid kasar untuk mendapat batas atas yang bagus
+            var bound = Long.MAX_VALUE
+            var cx = rl
+            var cy = rt
+            for (dy in rt..maxDy step 8) {
+                for (dx in rl..maxDx step 8) {
+                    val v = ssdAt(screenPx, sw, dx, dy, tmplPx, tw, th, bound)
+                    if (v < bound) { bound = v; cx = dx; cy = dy }
                 }
             }
+
+            // Refine: grid rapat di sekitar seed terbaik
+            val ryStart = if (cy - 6 > rt) cy - 6 else rt
+            val ryEnd = if (cy + 6 < maxDy) cy + 6 else maxDy
+            val rxStart = if (cx - 6 > rl) cx - 6 else rl
+            val rxEnd = if (cx + 6 < maxDx) cx + 6 else maxDx
+            for (dy in ryStart..ryEnd step 2) {
+                for (dx in rxStart..rxEnd step 2) {
+                    val v = ssdAt(screenPx, sw, dx, dy, tmplPx, tw, th, bound)
+                    if (v < bound) bound = v
+                }
+            }
+
+            // Scan utama penuh; bound + 1 agar kandidat yang seri tetap bisa menang (urutan scan)
+            var bestSsd = bound + 1
+            var bestDx = -1
+            var bestDy = -1
+            for (dy in rt..maxDy step 2) {
+                for (dx in rl..maxDx step 2) {
+                    val v = ssdAt(screenPx, sw, dx, dy, tmplPx, tw, th, bestSsd)
+                    if (v < bestSsd) { bestSsd = v; bestDx = dx; bestDy = dy }
+                }
+            }
+
             return Triple(bestSsd, bestDx, bestDy)
+        }
+
+        private fun ssdAt(
+            screenPx: IntArray, sw: Int, dx: Int, dy: Int,
+            tmplPx: IntArray, tw: Int, th: Int, limit: Long
+        ): Long {
+            var ssd = 0L
+            var ty = 0
+            while (ty < th) {
+                val so = (dy + ty) * sw + dx
+                val to = ty * tw
+                var tx = 0
+                while (tx < tw) {
+                    val sp = screenPx[so + tx]
+                    val tp = tmplPx[to + tx]
+                    val dr = (sp shr 16 and 0xff) - (tp shr 16 and 0xff)
+                    val dg = (sp shr 8 and 0xff) - (tp shr 8 and 0xff)
+                    val db = (sp and 0xff) - (tp and 0xff)
+                    ssd += (dr * dr + dg * dg + db * db).toLong()
+                    if (ssd >= limit) return ssd
+                    tx += 2
+                }
+                ty += 2
+            }
+            return ssd
         }
     }
 
