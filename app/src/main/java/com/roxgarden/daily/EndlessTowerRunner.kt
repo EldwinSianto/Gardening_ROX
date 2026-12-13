@@ -850,8 +850,13 @@ class EndlessTowerRunner(
             hits = runOcrHits()
         }
 
-        // Cek apakah kekurangan Tower Key
-        if (hits.any { norm(it.text).contains("towerkey") || norm(it.text).contains("insufficient") }) {
+        // Cek apakah kekurangan Tower Key (toast singkat ATAU panel Floor Picker masih tetap terbuka setelah tap)
+        val missingKey = hits.any {
+            norm(it.text).contains("towerkey") ||
+                norm(it.text).contains("insufficient") ||
+                norm(it.text).contains("pleaseselectstartingfloor")
+        }
+        if (missingKey) {
             if (!autoBuyKey) {
                 hud("⚠ Tower Key habis (auto-buy OFF)")
                 closePanels()
@@ -876,25 +881,23 @@ class EndlessTowerRunner(
     }
 
     private suspend fun buyTowerKeyFromSundries(): Boolean {
-        closePanels()
-        // Geser sedikit ke kanan menuju NPC Vienna Lindra (Sundries Store) tepat di sebelah kanan tower
-        swipe(JOY_CX, JOY_CY, JOY_CX + 0.08f, JOY_CY, 900L)
+        // Tutup panel Floor Picker (X di 1240, 46)
+        tap(0.969f, 0.064f)
         delay(800)
-        tap(0.62f, 0.45f)
-        delay(1200)
+        // NPC Vienna Lindra (Sundries Store) berdiri tepat di kiri batu Endless Stone (450, 385)
+        tap(0.352f, 0.535f)
+        delay(1800)
         tap(NPC_BTN_X, NPC_SUNDRIES_Y)
         delay(1200)
         tap(SUNDRIES_KEY_BUY_X, SUNDRIES_KEY_BUY_Y)
-        delay(800)
+        delay(900)
         tap(MODAL_PURCHASE_X, MODAL_PURCHASE_Y)
         delay(900)
         tap(STORE_CLOSE_X, STORE_CLOSE_Y)
-        delay(800)
-        // Kembali ke kiri (Endless Stone)
-        swipe(JOY_CX, JOY_CY, JOY_CX - 0.08f, JOY_CY, 900L)
-        delay(800)
-        tap(0.45f, 0.45f)
-        delay(1200)
+        delay(900)
+        // Kembali tap batu Endless Stone di sebelah kanan (745, 345)
+        tap(0.582f, 0.479f)
+        delay(1600)
         return true
     }
 
