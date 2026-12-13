@@ -2426,9 +2426,12 @@ class GardenService : AccessibilityService() {
     // REGION HELPERS â€" koordinat dari DebugOverlayManager (live, auto-saved)
     // â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
 
-    // Audit hanya boleh SATU yang jalan: diagnosa boleh sampling, tapi menumpuk inferensi ONNX
-    // di emulator akan memperlambat capture yang justru sedang kita optimalkan.
+    // Audit hanya boleh SATU yang jalan & di-sampling 1× tiap 10 tap fast-path agar
+    // beban CPU ONNX di emulator turun drastis tanpa kehilangan pemantauan akurasi template.
     @Volatile private var observeOcrBusy = false
+    private var auditFastPathCount = 0
+    private val AUDIT_SAMPLE_EVERY = 10
+    private val SEC_REGEX = Regex("""(\d+)\s*s""")
 
     /**
      * AUDIT TEMPLATE vs OCR (permintaan user: "cek template dan OCR bersamaan, bukan sequence").
@@ -2450,6 +2453,11 @@ class GardenService : AccessibilityService() {
      * termasuk di jalur dilewati, supaya tidak ada frame 3.7MB yang bocor.
      */
     private fun auditFastPath(shot: Bitmap) {
+        auditFastPathCount++
+        if ((auditFastPathCount - 1) % AUDIT_SAMPLE_EVERY != 0) {
+            if (!shot.isRecycled) shot.recycle()
+            return
+        }
         if (observeOcrBusy) {
             perf.bump("audit-dilewati")
             if (!shot.isRecycled) shot.recycle()
@@ -2458,7 +2466,8 @@ class GardenService : AccessibilityService() {
         observeOcrBusy = true
         scope.launch {
             try {
-                val v = try { perf.time(PerfStats.OCR) { analyzeScreen(shot) } }
+                // readOnly = true: murni mengamati, tidak boleh memutasi normalStreak / lastReadStamina.
+                val v = try { perf.time(PerfStats.OCR) { analyzeScreen(shot, readOnly = true) } }
                         catch (t: Throwable) { null }
                 when (v?.type) {
                     null -> perf.bump("audit-error")
@@ -2587,7 +2596,7 @@ class GardenService : AccessibilityService() {
      *      - "gathering" â†’ GATHERING
      *      - "gardening" â†’ GARDENING_READY
      */
-    private fun analyzeScreen(bitmap: Bitmap): GameStatus {
+    private fun analyzeScreen(bitmap: Bitmap, readOnly: Boolean = false): GameStatus {
         val processor = ocrProcessor ?: return GameStatus(StatusType.NORMAL)
 
         // Deteksi captcha via looksLikeCaptcha (member; ≥2 sinyal independen — lihat definisinya).
@@ -2603,9 +2612,9 @@ class GardenService : AccessibilityService() {
         if (statusText.isNotEmpty()) Log.d(TAG, "OCR status: '$statusText'")
         val lower = statusText.lowercase()
 
-        // Captcha popup biasanya menutupi area gardening juga â€" cek juga di sini
+        // Captcha popup biasanya menutupi area gardening juga — cek juga di sini
         if (looksLikeCaptcha(lower)) {
-            captchaStatusHint = statusText
+            if (!readOnly) captchaStatusHint = statusText
             return GameStatus(StatusType.CAPTCHA_PRESENT)
         }
 
@@ -2613,7 +2622,7 @@ class GardenService : AccessibilityService() {
             "insufficient" in lower || "stamina" in lower ->
                 GameStatus(StatusType.INSUFFICIENT_STAMINA)
             "maturity" in lower || "until" in lower -> {
-                val match = Regex("""(\d+)\s*s""").find(lower)
+                val match = SEC_REGEX.find(lower)
                 val sec = match?.groupValues?.get(1)?.toIntOrNull() ?: 0
                 // Mekanik game: maturity MAKSIMAL 60 detik. Angka di atas itu pasti salah baca
                 // (mis. bar petak tetangga / digit tergabung) — dulu diterima sampai 300 dan bot
@@ -2633,7 +2642,7 @@ class GardenService : AccessibilityService() {
                 GameStatus(StatusType.UNTIL_MATURITY, sec)
             }
             "cannot garden" in lower || "can't garden" in lower -> {
-                val sec = (Regex("""(\d+)\s*s""").find(lower)?.groupValues?.get(1)?.toIntOrNull() ?: 60)
+                val sec = (SEC_REGEX.find(lower)?.groupValues?.get(1)?.toIntOrNull() ?: 60)
                     .coerceIn(1, 60)   // mekanik game: cooldown tak pernah > 60s
                 Log.d(TAG, "Cannot garden, cooldown ~${sec}s")
                 GameStatus(StatusType.UNTIL_MATURITY, sec)
@@ -2642,54 +2651,58 @@ class GardenService : AccessibilityService() {
             "gathering" in lower || "gather" in lower -> GameStatus(StatusType.GATHERING)
             "gardening" in lower -> GameStatus(StatusType.GARDENING_READY)
             else -> {
-                // Fallback: teks status kosong berkali-kali (bot "diam") — mungkin ada popup
-                // yang tidak menutupi region status. Cek full-screen tiap beberapa siklus.
-                normalStreak++
-                if (normalStreak == 3) {
-                    // Atau display game pindah (MuMu recreate display saat ganti tab) →
-                    // paksa probe ulang di capture berikutnya
-                    Log.d(TAG, "OCR kosong 3× — reset display game, probe ulang")
-                    rootDisplay = null
+                if (readOnly) {
+                    GameStatus(StatusType.NORMAL)
+                } else {
+                    // Fallback: teks status kosong berkali-kali (bot "diam") — mungkin ada popup
+                    // yang tidak menutupi region status. Cek full-screen tiap beberapa siklus.
+                    normalStreak++
+                    if (normalStreak == 3) {
+                        // Atau display game pindah (MuMu recreate display saat ganti tab) →
+                        // paksa probe ulang di capture berikutnya
+                        Log.d(TAG, "OCR kosong 3× — reset display game, probe ulang")
+                        rootDisplay = null
+                    }
+                    // Buta 2 siklus = kemungkinan besar ADA yang menutupi tombol (popup/panel) —
+                    // dulu baru dicek setelah 5 siklus (~15 detik buta percuma, watchdog bisa
+                    // keburu memicu navigasi ulang yang tidak perlu).
+                    if (normalStreak >= 2) {
+                        normalStreak = 0
+                        val fullText = try {
+                            val r = processor.processImage(bitmap, includeAllConfidenceScores = true)
+                            val w = bitmap.width.toFloat()
+                            val h = bitmap.height.toFloat()
+                            // Kecualikan pita chat (y > 0.78), kecuali penanda "Resurrect" di pojok kanan bawah.
+                            r.texts.indices.filter { i ->
+                                val b = r.boxes[i].boundingRect()
+                                val cx = (b.left + b.right) / 2f
+                                val cy = (b.top + b.bottom) / 2f
+                                UiScreenGraph.shouldIncludeOcrBox(cx / w, cy / h, r.texts[i].lowercase())
+                            }.joinToString(" ") { r.texts[it] }.lowercase()
+                        } catch (_: Throwable) { "" }
+                        if (UiScreenGraph.identify(fullText).screen == ScreenId.CHARACTER_DEAD) {
+                            Log.w(TAG, "Karakter mati (Resurrect) terdeteksi via full-screen OCR")
+                            return GameStatus(StatusType.CHARACTER_DEAD)
+                        }
+                        if (isGamePopup(fullText)) {
+                            Log.d(TAG, "Popup game terdeteksi via full-screen OCR")
+                            return GameStatus(StatusType.GAME_POPUP)
+                        }
+                        if (UiScreenGraph.isTopToolbarExpandedOnHud(fullText)) {
+                            Log.w(TAG, "Toolbar kanan atas terbuka di HUD_MAIN via full-screen OCR")
+                            return GameStatus(StatusType.TOP_TOOLBAR_OPEN)
+                        }
+                        if (isStuckPanel(fullText)) {
+                            Log.w(TAG, "Panel nyangkut terdeteksi via full-screen OCR")
+                            return GameStatus(StatusType.PANEL_STUCK)
+                        }
+                        if (UiScreenGraph.isUnknownModalCoveringHud(bitmap, fullText)) {
+                            Log.w(TAG, "Panel tak dikenal menutupi HUD (HP bar hilang) → PANEL_STUCK")
+                            return GameStatus(StatusType.PANEL_STUCK)
+                        }
+                    }
+                    GameStatus(StatusType.NORMAL)
                 }
-                // Buta 2 siklus = kemungkinan besar ADA yang menutupi tombol (popup/panel) —
-                // dulu baru dicek setelah 5 siklus (~15 detik buta percuma, watchdog bisa
-                // keburu memicu navigasi ulang yang tidak perlu).
-                if (normalStreak >= 2) {
-                    normalStreak = 0
-                    val fullText = try {
-                        val r = processor.processImage(bitmap, includeAllConfidenceScores = true)
-                        val w = bitmap.width.toFloat()
-                        val h = bitmap.height.toFloat()
-                        // Kecualikan pita chat (y > 0.78), kecuali penanda "Resurrect" di pojok kanan bawah.
-                        r.texts.indices.filter { i ->
-                            val b = r.boxes[i].boundingRect()
-                            val cx = (b.left + b.right) / 2f
-                            val cy = (b.top + b.bottom) / 2f
-                            UiScreenGraph.shouldIncludeOcrBox(cx / w, cy / h, r.texts[i].lowercase())
-                        }.joinToString(" ") { r.texts[it] }.lowercase()
-                    } catch (_: Throwable) { "" }
-                    if (UiScreenGraph.identify(fullText).screen == ScreenId.CHARACTER_DEAD) {
-                        Log.w(TAG, "Karakter mati (Resurrect) terdeteksi via full-screen OCR")
-                        return GameStatus(StatusType.CHARACTER_DEAD)
-                    }
-                    if (isGamePopup(fullText)) {
-                        Log.d(TAG, "Popup game terdeteksi via full-screen OCR")
-                        return GameStatus(StatusType.GAME_POPUP)
-                    }
-                    if (UiScreenGraph.isTopToolbarExpandedOnHud(fullText)) {
-                        Log.w(TAG, "Toolbar kanan atas terbuka di HUD_MAIN via full-screen OCR")
-                        return GameStatus(StatusType.TOP_TOOLBAR_OPEN)
-                    }
-                    if (isStuckPanel(fullText)) {
-                        Log.w(TAG, "Panel nyangkut terdeteksi via full-screen OCR")
-                        return GameStatus(StatusType.PANEL_STUCK)
-                    }
-                    if (UiScreenGraph.isUnknownModalCoveringHud(bitmap, fullText)) {
-                        Log.w(TAG, "Panel tak dikenal menutupi HUD (HP bar hilang) → PANEL_STUCK")
-                        return GameStatus(StatusType.PANEL_STUCK)
-                    }
-                }
-                GameStatus(StatusType.NORMAL)
             }
         }
         // JARING KEDUA BAR MATURITY: tap barusan terbukti no-op (noopTapStreak > 0) tapi OCR
@@ -2705,10 +2718,11 @@ class GardenService : AccessibilityService() {
         }
         // Cek bar Stamina kiri-atas secara langsung agar stamina 0/4000 terdeteksi seketika
         // tanpa menunggu tap tombol Gardening (penting saat sedang di luar window G1/G2).
-        if (state.type == StatusType.GARDENING_READY ||
+        // Jalur readOnly (auditFastPath) sengaja dilewati agar tidak race-condition menulis state.
+        if (!readOnly && (state.type == StatusType.GARDENING_READY ||
             state.type == StatusType.PLANT_NOT_READY ||
             state.type == StatusType.UNTIL_MATURITY ||
-            state.type == StatusType.NORMAL) {
+            state.type == StatusType.NORMAL)) {
             val nowMs = System.currentTimeMillis()
             val needHudCheck = odinDrainPending ||
                 (state.type == StatusType.GARDENING_READY && !shouldGardenNow()) ||
@@ -3460,154 +3474,6 @@ class GardenService : AccessibilityService() {
         }
     }
 
-    private var captchaTemplateCache: Map<Char, Bitmap>? = null
-
-    private fun getCaptchaTemplates(): Map<Char, Bitmap> {
-        captchaTemplateCache?.let { return it }
-        val paths = mapOf(
-            '1' to "captcha_tmpl/d1.png", '2' to "captcha_tmpl/d2.png",
-            '3' to "captcha_tmpl/d3.png", '4' to "captcha_tmpl/d4.png",
-            '5' to "captcha_tmpl/d5.png", '6' to "captcha_tmpl/d6.png",
-            '7' to "captcha_tmpl/d7.png", '8' to "captcha_tmpl/d8.png",
-            '9' to "captcha_tmpl/d9.png",
-            '+' to "captcha_tmpl/op_add.png",
-            '-' to "captcha_tmpl/op_sub.png",
-            '*' to "captcha_tmpl/op_mul.png"
-        )
-        val loaded = paths.mapNotNull { (ch, path) ->
-            try { ch to assets.open(path).use { BitmapFactory.decodeStream(it) } }
-            catch (e: Exception) { Log.w(TAG, "Captcha template gagal: $path"); null }
-        }.toMap()
-        captchaTemplateCache = loaded
-        return loaded
-    }
-
-    // Template matching untuk baca soal captcha (A op B).
-    // Pakai region "captcha" yang sudah di-calibrate tepat di atas ekspresi.
-    // Template di-scale turun otomatis kalau lebih besar dari tinggi region.
-    private fun parseMathQuestionByTemplate(bitmap: Bitmap): Triple<Int, String, Int>? {
-        val cp = regionPx("captcha", bitmap) ?: return null
-        val sx = cp[0]; val sy = cp[1]
-        val rw = cp[2] - cp[0]; val rh = cp[3] - cp[1]
-        if (rw <= 0 || rh <= 0) return null
-
-        Log.d(TAG, "CaptchaTmpl region: rw=$rw rh=$rh")
-
-        val regionPixels = IntArray(rw * rh)
-        bitmap.getPixels(regionPixels, 0, rw, sx, sy, rw, rh)
-
-        val BRIGHT_PENALTY = 200.0  // per pixel: template bright tapi screen gelap
-        val candidates = mutableListOf<Triple<Char, Int, Double>>()
-
-        for ((ch, origTmpl) in getCaptchaTemplates()) {
-            // Scale template turun agar muat di region (jaga aspek ratio)
-            val scale = if (origTmpl.height > rh) rh.toFloat() / origTmpl.height else 1f
-            val tmpl = if (scale < 1f) {
-                val sw = (origTmpl.width * scale).toInt().coerceAtLeast(1)
-                val sh = (origTmpl.height * scale).toInt().coerceAtLeast(1)
-                Bitmap.createScaledBitmap(origTmpl, sw, sh, true)
-            } else origTmpl
-
-            val tw = tmpl.width; val th = tmpl.height
-            val maxDx = rw - tw; val maxDy = rh - th
-            if (maxDx < 0 || maxDy < 0) {
-                if (scale < 1f) tmpl.recycle()
-                continue
-            }
-
-            val tPixels = IntArray(tw * th)
-            tmpl.getPixels(tPixels, 0, tw, 0, 0, tw, th)
-
-            // darkMask: template pixel gelap (outline karakter)
-            // brightMask: template pixel terang (background — seharusnya juga terang di screen)
-            val darkMask = BooleanArray(tPixels.size) { i ->
-                val tp = tPixels[i]
-                if ((tp ushr 24) < 128) return@BooleanArray false
-                val g = ((tp shr 16 and 0xff) * 77 + (tp shr 8 and 0xff) * 150 + (tp and 0xff) * 29) shr 8
-                g < 140
-            }
-            val brightMask = BooleanArray(tPixels.size) { i ->
-                val tp = tPixels[i]
-                if ((tp ushr 24) < 128) return@BooleanArray false
-                val g = ((tp shr 16 and 0xff) * 77 + (tp shr 8 and 0xff) * 150 + (tp and 0xff) * 29) shr 8
-                g > 200
-            }
-            val darkCount = darkMask.count { it }.coerceAtLeast(1)
-            var bestScoreScaled = Long.MAX_VALUE
-            var bestScore = Double.MAX_VALUE
-            var bestDx = -1
-
-            for (dy in 0..maxDy) {
-                for (dx in 0..maxDx) {
-                    var darkSad = 0L
-                    var bPenalty = 0
-                    outer@ for (ty in 0 until th step 2) {
-                        for (tx in 0 until tw step 2) {
-                            val idx = ty * tw + tx
-                            when {
-                                darkMask[idx] -> {
-                                    val tp = tPixels[idx]
-                                    val sp = regionPixels[(dy + ty) * rw + (dx + tx)]
-                                    val dr = (sp shr 16 and 0xff) - (tp shr 16 and 0xff)
-                                    val dg = (sp shr 8 and 0xff) - (tp shr 8 and 0xff)
-                                    val db = (sp and 0xff) - (tp and 0xff)
-                                    darkSad += (dr * dr + dg * dg + db * db).toLong()
-                                    if (darkSad >= bestScoreScaled) break@outer
-                                }
-                                brightMask[idx] -> {
-                                    val sp = regionPixels[(dy + ty) * rw + (dx + tx)]
-                                    val sg = ((sp shr 16 and 0xff) * 77 + (sp shr 8 and 0xff) * 150 + (sp and 0xff) * 29) shr 8
-                                    if (sg < 120) bPenalty++
-                                }
-                            }
-                        }
-                    }
-                    val score = darkSad.toDouble() / darkCount + bPenalty * BRIGHT_PENALTY
-                    if (score < bestScore) {
-                        bestScore = score
-                        bestScoreScaled = (score * darkCount).toLong()
-                        bestDx = dx
-                    }
-                }
-            }
-
-            if (scale < 1f) tmpl.recycle()
-            if (bestDx < 0) continue
-            candidates.add(Triple(ch, bestDx + tw / 2, bestScore))
-            Log.d(TAG, "CaptchaTmpl '$ch': cx=$bestDx score=${"%.0f".format(bestScore)}")
-        }
-
-        // NMS overlap threshold: ~1/6 lebar region (sesuai jarak antar karakter di region sempit)
-        val nmsOverlap = (rw / 6).coerceIn(15, 50)
-        candidates.sortBy { it.third }
-        val selected = mutableListOf<Triple<Char, Int, Double>>()
-        for (c in candidates) {
-            if (selected.size >= 3) break
-            if (selected.none { s -> Math.abs(s.second - c.second) < nmsOverlap }) selected.add(c)
-        }
-
-        if (selected.size != 3) {
-            Log.w(TAG, "CaptchaTmpl: ${selected.size} match, butuh 3")
-            return null
-        }
-
-        selected.sortBy { it.second }
-        val (left, mid, right) = selected
-        Log.d(TAG, "CaptchaTmpl kandidat: '${left.first}'@${left.second}(${left.third.toInt()}) '${mid.first}'@${mid.second}(${mid.third.toInt()}) '${right.first}'@${right.second}(${right.third.toInt()})")
-
-        val operators = setOf('+', '-', '*')
-        if (mid.first !in operators || left.first !in '1'..'9' || right.first !in '1'..'9') {
-            Log.w(TAG, "CaptchaTmpl: struktur salah: ${left.first} ${mid.first} ${right.first}")
-            return null
-        }
-
-        val a = left.first.digitToInt()
-        val op = mid.first.toString()
-        val b = right.first.digitToInt()
-        Log.d(TAG, "CaptchaTmpl soal: $a $op $b")
-        return Triple(a, op, b)
-    }
-
     private fun parseMathQuestion(bitmap: Bitmap): Triple<Int, String, Int>? {
         val processor = ocrProcessor ?: return null
         val mathRegex = Regex("""(?<!\d)(\d{1,2})\s*([+\-*/])\s*(\d{1,2})(?!\d)""")
@@ -4151,35 +4017,6 @@ class GardenService : AccessibilityService() {
         val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         output.setPixels(pixels, 0, w, 0, 0, w, h)
         return output
-    }
-
-    // Binarize dengan contrast stretch dulu + threshold variabel, opsional invert
-    private fun binarizeWithContrast(bitmap: Bitmap, thresholdPct: Float = 0.5f, invert: Boolean = false): Bitmap {
-        val w = bitmap.width; val h = bitmap.height
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-
-        // Konversi ke grayscale + cari min/max untuk contrast stretch
-        val gray = IntArray(pixels.size)
-        var minG = 255; var maxG = 0
-        for (i in pixels.indices) {
-            val p = pixels[i]
-            val g = ((0.299f * ((p shr 16) and 0xFF) + 0.587f * ((p shr 8) and 0xFF) + 0.114f * (p and 0xFF))).toInt()
-            gray[i] = g
-            if (g < minG) minG = g
-            if (g > maxG) maxG = g
-        }
-        val range = (maxG - minG).coerceAtLeast(1)
-        val threshold = (minG + range * thresholdPct).toInt()
-
-        for (i in pixels.indices) {
-            val isLight = gray[i] > threshold
-            val isFg = if (invert) isLight else !isLight
-            pixels[i] = if (isFg) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
-        }
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        out.setPixels(pixels, 0, w, 0, 0, w, h)
-        return out
     }
 
     private fun resumeAfterDelay(delayMs: Long) {

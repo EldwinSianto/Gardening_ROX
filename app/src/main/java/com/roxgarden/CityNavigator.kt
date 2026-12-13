@@ -293,6 +293,8 @@ class CityNavigator(
         // navigasi yang SUKSES dilaporkan gagal → planner reset & mengulang percuma.
         private const val ARRIVE_POLLS = 40   // 40 × 2.5s ≈ 100 detik; keluar lebih awal kalau sudah tiba
         private const val D_ARRIVE = 2500L
+        private val STAM_FRAC_REGEX = Regex("""(\d+)\s*/\s*(\d+)""")
+        private val LEADING_O_SLASH_REGEX = Regex("""(?i)\bo(?=\s*/)""")
 
         internal enum class ScrollDirection { DOWN, UP, RESET_THEN_DOWN }
 
@@ -1213,8 +1215,6 @@ class CityNavigator(
             } ?: return null
 
             Log.d(TAG, "readStaminaFromLifePanel: strip='${res.texts.joinToString(" | ")}'")
-            val fracRegex = Regex("""(\d+)\s*/\s*(\d+)""")
-            val leadingORegex = Regex("""(?i)\bo(?=\s*/)""")
 
             var labelY: Float? = null
             for (i in res.texts.indices) {
@@ -1222,8 +1222,8 @@ class CityNavigator(
                 if ("stamina" in lower || "stam" in lower || "amina" in lower) {
                     val r = res.boxes[i].boundingRect()
                     labelY = (r.top + r.bottom) / 2f
-                    val fixed = leadingORegex.replace(res.texts[i], "0")
-                    val m = fracRegex.find(fixed)
+                    val fixed = LEADING_O_SLASH_REGEX.replace(res.texts[i], "0")
+                    val m = STAM_FRAC_REGEX.find(fixed)
                     if (m != null) {
                         val cur = m.groupValues[1].toIntOrNull()
                         val max = m.groupValues[2].toIntOrNull()
@@ -1240,8 +1240,8 @@ class CityNavigator(
             for (i in res.texts.indices) {
                 val lower = res.texts[i].lowercase()
                 if ("exp" in lower || "odin" in lower) continue
-                val fixed = leadingORegex.replace(res.texts[i], "0")
-                val m = fracRegex.find(fixed) ?: continue
+                val fixed = LEADING_O_SLASH_REGEX.replace(res.texts[i], "0")
+                val m = STAM_FRAC_REGEX.find(fixed) ?: continue
                 val cur = m.groupValues[1].toIntOrNull() ?: continue
                 val max = m.groupValues[2].toIntOrNull() ?: continue
                 if (max !in 1000..6000 || max % 500 != 0 || cur !in 0..max) continue

@@ -106,6 +106,31 @@ class WeatherScanner(
         private const val WEATHER_Y2 = 0.210f
 
         /**
+         * Pisahkan CancellationException (mis. tombol STOP) dari error runtime biasa:
+         * - body selesai normal  → panggil [onNormalEnd], lalu [onFinally]
+         * - CancellationException → rethrow langsung tanpa [onError] (cegah tap pasca-STOP),
+         *                           tanpa [onNormalEnd], tetap jalankan [onFinally]
+         * - Throwable lain        → panggil [onError], lalu [onFinally]
+         */
+        internal suspend fun runScanBody(
+            onNormalEnd: () -> Unit,
+            onError: suspend (Throwable) -> Unit,
+            onFinally: () -> Unit,
+            body: suspend () -> Unit
+        ) {
+            try {
+                body()
+                onNormalEnd()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                onError(t)
+            } finally {
+                onFinally()
+            }
+        }
+
+        /**
          * Inti pencarian SSD, dipisah dari Bitmap supaya bisa diuji di JVM (Bitmap di unit test
          * cuma stub). Kandidat: dx = [rl]..[maxDx], dy = [rt]..[maxDy], langkah 2 piksel.
          *
@@ -437,71 +462,79 @@ class WeatherScanner(
         val ocr = ocrProvider() ?: return
         scanning = true
         var mapOpened = false
-        try {
-            if (!openWorldMap(ocr)) {
-                // Batalkan: jangan menyapu layar yang bukan map. TAPI tap tadi mungkin sudah membuka
-                // SEBAGIAN (region view) — wajib ditutup, kalau tidak garden loop buta selamanya.
-                Log.w(TAG, "world map TIDAK terbuka — scan dibatalkan (forecast lama dipertahankan)")
-                closeMapIfOpen(ocr)
-                return
-            }
-            mapOpened = true
-            var readOk = 0
-
-            for (city in targetCities) {
-                val tapPoint = sweepFindCity(ocr, city)
-                if (tapPoint == null) {
-                    Log.w(TAG, "Kota '$city' tidak ketemu setelah sweep")
-                    continue
+        var completedNormally = false
+        runScanBody(
+            onNormalEnd = { completedNormally = true },
+            onError = { t ->
+                Log.e(TAG, "scan error: ${t.javaClass.simpleName}: ${t.message}", t)
+                // best-effort: pastikan map tertutup agar tidak mengganggu loop gardening
+                if (mapOpened) {
+                    repeat(2) { tapRegion("map_close_x") }
                 }
-                Log.d(TAG, "tap '$city' di (${tapPoint.first}, ${tapPoint.second})")
-                tap(tapPoint.first, tapPoint.second)
-                delay(D_CITY)
+            },
+            onFinally = {
+                // lastScan hanya diperbarui bila scan selesai normal — scan yang dibatalkan STOP
+                // tidak boleh menunda scan berikutnya selama MIN_RESCAN_MS.
+                if (completedNormally) lastScan = System.currentTimeMillis()
+                scanning = false
+            },
+            body = {
+                if (!openWorldMap(ocr)) {
+                    // Batalkan: jangan menyapu layar yang bukan map. TAPI tap tadi mungkin sudah membuka
+                    // SEBAGIAN (region view) — wajib ditutup, kalau tidak garden loop buta selamanya.
+                    Log.w(TAG, "world map TIDAK terbuka — scan dibatalkan (forecast lama dipertahankan)")
+                    closeMapIfOpen(ocr)
+                    return@runScanBody
+                }
+                mapOpened = true
+                var readOk = 0
 
-                var opened = false
-                val fshot = captureRetry()
-                if (fshot != null) {
-                    val slots = readForecast(ocr, fshot)
-                    fshot.recycle()
-                    if (slots.isNotEmpty()) {
-                        opened = true
-                        readOk++
-                        synchronized(forecasts) { forecasts[city] = CityForecast(city, slots, System.currentTimeMillis()) }
-                        val summary = slots.joinToString(" | ") {
-                            "${it.time} ${it.type}${if (it.isBoost) "*BOOST" else ""}"
-                        }
-                        Log.d(TAG, "WEATHER $city: $summary")
-                    } else {
-                        Log.w(TAG, "$city: tap tidak membuka forecast (masih di world map?)")
+                for (city in targetCities) {
+                    val tapPoint = sweepFindCity(ocr, city)
+                    if (tapPoint == null) {
+                        Log.w(TAG, "Kota '$city' tidak ketemu setelah sweep")
+                        continue
                     }
-                }
-                // Balik ke world map untuk kota berikutnya:
-                // - kalau forecast kebuka (di region view kota) → tombol World Map
-                // - kalau tidak (masih di world map) → tidak perlu apa-apa
-                if (opened) { tapRegion("worldmap_btn"); delay(D_BACK) }
-            }
+                    Log.d(TAG, "tap '$city' di (${tapPoint.first}, ${tapPoint.second})")
+                    tap(tapPoint.first, tapPoint.second)
+                    delay(D_CITY)
 
-            // tutup: world map → region view → game
-            tapRegion("map_close_x"); delay(600)
-            tapRegion("map_close_x"); delay(600)
-            mapOpened = false
-            if (readOk == 0) {
-                // Semua kota gagal dibaca padahal map terbuka → forecast di memori adalah SISA scan
-                // lama. Planner masih memakainya, jadi ini harus kelihatan di log, bukan senyap.
-                Log.w(TAG, "TIDAK ADA kota yang berhasil dibaca — forecast di bawah ini data LAMA")
+                    var opened = false
+                    val fshot = captureRetry()
+                    if (fshot != null) {
+                        val slots = readForecast(ocr, fshot)
+                        fshot.recycle()
+                        if (slots.isNotEmpty()) {
+                            opened = true
+                            readOk++
+                            synchronized(forecasts) { forecasts[city] = CityForecast(city, slots, System.currentTimeMillis()) }
+                            val summary = slots.joinToString(" | ") {
+                                "${it.time} ${it.type}${if (it.isBoost) "*BOOST" else ""}"
+                            }
+                            Log.d(TAG, "WEATHER $city: $summary")
+                        } else {
+                            Log.w(TAG, "$city: tap tidak membuka forecast (masih di world map?)")
+                        }
+                    }
+                    // Balik ke world map untuk kota berikutnya:
+                    // - kalau forecast kebuka (di region view kota) → tombol World Map
+                    // - kalau tidak (masih di world map) → tidak perlu apa-apa
+                    if (opened) { tapRegion("worldmap_btn"); delay(D_BACK) }
+                }
+
+                // tutup: world map → region view → game
+                tapRegion("map_close_x"); delay(600)
+                tapRegion("map_close_x"); delay(600)
+                mapOpened = false
+                if (readOk == 0) {
+                    // Semua kota gagal dibaca padahal map terbuka → forecast di memori adalah SISA scan
+                    // lama. Planner masih memakainya, jadi ini harus kelihatan di log, bukan senyap.
+                    Log.w(TAG, "TIDAK ADA kota yang berhasil dibaca — forecast di bawah ini data LAMA")
+                }
+                saveForecasts()
+                logBoostSummary()
             }
-            saveForecasts()
-            logBoostSummary()
-        } catch (t: Throwable) {
-            Log.e(TAG, "scan error: ${t.javaClass.simpleName}: ${t.message}", t)
-            // best-effort: pastikan map tertutup agar tidak mengganggu loop gardening
-            if (mapOpened) {
-                repeat(2) { tapRegion("map_close_x"); }
-            }
-        } finally {
-            lastScan = System.currentTimeMillis()
-            scanning = false
-        }
+        )
     }
 
     private fun logBoostSummary() {

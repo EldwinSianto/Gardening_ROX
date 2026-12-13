@@ -47,18 +47,6 @@ data class TextBox(
     }
 }
 
-data class QuickCheckResult(
-    val hasText: Boolean,
-    val detectorHit: Boolean,
-    val examinedDetections: Int,
-    val candidateCount: Int,
-    val evaluatedCandidates: Int,
-    val maxDetectionScore: Float?,
-    val bestRecognitionScore: Float?,
-    val bestRecognitionText: String?,
-    val matchedDetectionScore: Float?
-)
-
 data class DebugOptions(
     val saveCrops: Boolean = false,
     val logRecognition: Boolean = false,
@@ -77,7 +65,6 @@ class OcrProcessor(
         private const val ANGLE_ASPECT_RATIO_THRESHOLD = 0.5f
         private const val LOW_CONFIDENCE_THRESHOLD = 0.65f
         private const val DEBUG_TAG = "OnnxOcrDebug"
-        private const val QUICK_CHECK_MAX_CANDIDATES = 3
     }
 
     private val ortEnv = OrtEnvironment.getEnvironment()
@@ -121,208 +108,116 @@ class OcrProcessor(
             return OcrResult(emptyList(), emptyList(), emptyList(), emptyList())
         }
 
-        // Step 2: Crop text regions
-        val croppedImages = detectionResult.mapIndexed { index, box ->
-            val cropped = cropTextRegion(bitmap, box)
-            saveDebugBitmap(cropped, "crop", index, "raw")
-            cropped
-        }.toMutableList()
+        // Step 2: Crop text regions. Deklarasi di luar try agar seluruh crop yang
+        // sudah dibuat tetap di-recycle jika exception terjadi di tengah loop.
+        val croppedImages = mutableListOf<Bitmap>()
 
-        val classificationMask = BooleanArray(croppedImages.size)
-        val rotationStates = BooleanArray(croppedImages.size)
-
-        if (useAngleClassification) {
-            val aspectCandidates = croppedImages.mapIndexedNotNull { index, image ->
-                val aspectRatio = image.width.toFloat() / image.height
-                if (aspectRatio < ANGLE_ASPECT_RATIO_THRESHOLD) index else null
-            }
-            classifyAndRotateIndices(
-                croppedImages,
-                aspectCandidates,
-                classificationMask,
-                rotationStates,
-                "angle_aspect"
-            )
-        }
-
-        // Step 3: Text recognition
-        val recognitionResults = recognizeText(croppedImages).toMutableList()
-
-        if (useAngleClassification && recognitionResults.isNotEmpty()) {
-            val lowConfidenceIndices = recognitionResults.mapIndexedNotNull { index, result ->
-                if (!classificationMask[index] && result.confidence < LOW_CONFIDENCE_THRESHOLD) index else null
+        try {
+            for ((index, box) in detectionResult.withIndex()) {
+                val cropped = cropTextRegion(bitmap, box)
+                croppedImages.add(cropped)
+                saveDebugBitmap(cropped, "crop", index, "raw")
             }
 
-            if (lowConfidenceIndices.isNotEmpty()) {
+            val classificationMask = BooleanArray(croppedImages.size)
+            val rotationStates = BooleanArray(croppedImages.size)
+
+            if (useAngleClassification) {
+                val aspectCandidates = croppedImages.mapIndexedNotNull { index, image ->
+                    val aspectRatio = image.width.toFloat() / image.height
+                    if (aspectRatio < ANGLE_ASPECT_RATIO_THRESHOLD) index else null
+                }
                 classifyAndRotateIndices(
                     croppedImages,
-                    lowConfidenceIndices,
+                    aspectCandidates,
                     classificationMask,
                     rotationStates,
-                    "angle_confidence"
+                    "angle_aspect"
                 )
-                val refreshed = recognizeText(lowConfidenceIndices.map { croppedImages[it] })
-                lowConfidenceIndices.forEachIndexed { refreshedIndex, originalIndex ->
-                    val current = recognitionResults[originalIndex]
-                    val updated = refreshed[refreshedIndex]
-                    recognitionResults[originalIndex] =
-                        if (updated.confidence > current.confidence) updated else current
+            }
+
+            // Step 3: Text recognition
+            val recognitionResults = recognizeText(croppedImages).toMutableList()
+
+            if (useAngleClassification && recognitionResults.isNotEmpty()) {
+                val lowConfidenceIndices = recognitionResults.mapIndexedNotNull { index, result ->
+                    if (!classificationMask[index] && result.confidence < LOW_CONFIDENCE_THRESHOLD) index else null
+                }
+
+                if (lowConfidenceIndices.isNotEmpty()) {
+                    classifyAndRotateIndices(
+                        croppedImages,
+                        lowConfidenceIndices,
+                        classificationMask,
+                        rotationStates,
+                        "angle_confidence"
+                    )
+                    val refreshed = recognizeText(lowConfidenceIndices.map { croppedImages[it] })
+                    lowConfidenceIndices.forEachIndexed { refreshedIndex, originalIndex ->
+                        val current = recognitionResults[originalIndex]
+                        val updated = refreshed[refreshedIndex]
+                        recognitionResults[originalIndex] =
+                            if (updated.confidence > current.confidence) updated else current
+                    }
+                }
+            }
+
+            if (debugOptions.logRecognition) {
+                logDebug("Detected ${recognitionResults.size} regions")
+                recognitionResults.forEachIndexed { index, result ->
+                    logDebug("[$index] score=${"%.3f".format(result.confidence)} text=${result.text}")
+                }
+            }
+
+            val characterBoxesPerDetection = recognitionResults.mapIndexed { index, result ->
+                buildCharacterBoxes(
+                    detectionResult[index],
+                    result.characterSpans,
+                    rotationStates[index]
+                )
+            }
+
+            // Step 4: Filter by confidence score
+            val minThreshold = if (includeAllConfidenceScores) FALLBACK_MIN_RECOGNITION_SCORE else MIN_RECOGNITION_SCORE
+            val filteredResults = mutableListOf<TextBox>()
+            val filteredTexts = mutableListOf<String>()
+            val filteredScores = mutableListOf<Float>()
+            val filteredCharacters = mutableListOf<List<CharacterBox>>()
+
+            for (i in recognitionResults.indices) {
+                val recognition = recognitionResults[i]
+                if (recognition.confidence >= minThreshold) {
+                    filteredResults.add(detectionResult[i])
+                    filteredTexts.add(recognition.text)
+                    filteredScores.add(recognition.confidence)
+                    filteredCharacters.add(characterBoxesPerDetection[i])
+                }
+            }
+            if (filteredResults.isEmpty()) {
+                val bestRecognition = recognitionResults.maxOfOrNull { it.confidence }
+                val thresholdString = String.format(Locale.US, "%.2f", minThreshold)
+                val bestRecognitionString = bestRecognition?.let { String.format(Locale.US, "%.3f", it) } ?: "none"
+                Log.i(
+                    DEBUG_TAG,
+                    "Recognition produced no results. detections=${detectionResult.size}, " +
+                        "includeAllConfidenceScores=$includeAllConfidenceScores, threshold=$thresholdString, " +
+                        "bestRecognitionScore=$bestRecognitionString"
+                )
+            }
+
+            return OcrResult(filteredResults, filteredTexts, filteredScores, filteredCharacters)
+        } finally {
+            croppedImages.forEach { img ->
+                if (img !== bitmap && !img.isRecycled) {
+                    img.recycle()
                 }
             }
         }
-
-        if (debugOptions.logRecognition) {
-            logDebug("Detected ${recognitionResults.size} regions")
-            recognitionResults.forEachIndexed { index, result ->
-                logDebug("[$index] score=${"%.3f".format(result.confidence)} text=${result.text}")
-            }
-        }
-
-        val characterBoxesPerDetection = recognitionResults.mapIndexed { index, result ->
-            buildCharacterBoxes(
-                detectionResult[index],
-                result.characterSpans,
-                rotationStates[index]
-            )
-        }
-
-        // Step 4: Filter by confidence score
-        val minThreshold = if (includeAllConfidenceScores) FALLBACK_MIN_RECOGNITION_SCORE else MIN_RECOGNITION_SCORE
-        val filteredResults = mutableListOf<TextBox>()
-        val filteredTexts = mutableListOf<String>()
-        val filteredScores = mutableListOf<Float>()
-        val filteredCharacters = mutableListOf<List<CharacterBox>>()
-
-        for (i in recognitionResults.indices) {
-            val recognition = recognitionResults[i]
-            if (recognition.confidence >= minThreshold) {
-                filteredResults.add(detectionResult[i])
-                filteredTexts.add(recognition.text)
-                filteredScores.add(recognition.confidence)
-                filteredCharacters.add(characterBoxesPerDetection[i])
-            }
-        }
-        if (filteredResults.isEmpty()) {
-            val bestRecognition = recognitionResults.maxOfOrNull { it.confidence }
-            val thresholdString = String.format(Locale.US, "%.2f", minThreshold)
-            val bestRecognitionString = bestRecognition?.let { String.format(Locale.US, "%.3f", it) } ?: "none"
-            Log.i(
-                DEBUG_TAG,
-                "Recognition produced no results. detections=${detectionResult.size}, " +
-                    "includeAllConfidenceScores=$includeAllConfidenceScores, threshold=$thresholdString, " +
-                    "bestRecognitionScore=$bestRecognitionString"
-            )
-        }
-
-        return OcrResult(filteredResults, filteredTexts, filteredScores, filteredCharacters)
     }
 
     private fun detectText(bitmap: Bitmap): List<TextBox> {
         val processor = TextDetector(detectionSession, ortEnv)
         return processor.detect(bitmap)
-    }
-
-    private fun recognizeCandidate(bitmap: Bitmap, box: TextBox): RecognitionResult? {
-        val crop = cropTextRegion(bitmap, box)
-        val crops = mutableListOf(crop)
-        val classificationMask = BooleanArray(1)
-        val rotationStates = BooleanArray(1)
-
-        if (useAngleClassification) {
-            val aspectRatio = crop.width.toFloat() / crop.height
-            val aspectCandidates = if (aspectRatio < ANGLE_ASPECT_RATIO_THRESHOLD) listOf(0) else emptyList()
-            classifyAndRotateIndices(
-                crops,
-                aspectCandidates,
-                classificationMask,
-                rotationStates,
-                "angle_aspect_quick"
-            )
-        }
-
-        var recognitionResults = recognizeText(crops)
-        if (useAngleClassification && recognitionResults.isNotEmpty()) {
-            val needsRetry = !classificationMask[0] && recognitionResults[0].confidence < LOW_CONFIDENCE_THRESHOLD
-            if (needsRetry) {
-                classifyAndRotateIndices(
-                    crops,
-                    listOf(0),
-                    classificationMask,
-                    rotationStates,
-                    "angle_confidence_quick"
-                )
-                val refreshed = recognizeText(crops)
-                if (refreshed.isNotEmpty() && refreshed[0].confidence > recognitionResults[0].confidence) {
-                    recognitionResults = refreshed
-                }
-            }
-        }
-
-        return recognitionResults.firstOrNull()
-    }
-
-    fun hasHighConfidenceText(
-        bitmap: Bitmap,
-        minimumDetectionConfidence: Float = 0.9f,
-        recognitionThreshold: Float = MIN_RECOGNITION_SCORE
-    ): QuickCheckResult {
-        val processor = TextDetector(detectionSession, ortEnv)
-        val detectionSummary = processor.collectHighConfidenceDetections(
-            bitmap = bitmap,
-            minimumDetectionConfidence = minimumDetectionConfidence,
-            maxCandidates = QUICK_CHECK_MAX_CANDIDATES
-        )
-
-        if (detectionSummary.candidates.isEmpty()) {
-            return QuickCheckResult(
-                hasText = false,
-                detectorHit = false,
-                examinedDetections = detectionSummary.examinedDetections,
-                candidateCount = 0,
-                evaluatedCandidates = 0,
-                maxDetectionScore = detectionSummary.maxDetectionScore,
-                bestRecognitionScore = null,
-                bestRecognitionText = null,
-                matchedDetectionScore = null
-            )
-        }
-
-        var evaluated = 0
-        var matched = false
-        var matchedDetectionScore: Float? = null
-        var bestRecognition: RecognitionResult? = null
-        var bestRecognitionScore = Float.NEGATIVE_INFINITY
-
-        for (candidate in detectionSummary.candidates) {
-            evaluated++
-            val recognition = recognizeCandidate(bitmap, candidate.box)
-            if (recognition != null) {
-                if (recognition.confidence > bestRecognitionScore) {
-                    bestRecognitionScore = recognition.confidence
-                    bestRecognition = recognition
-                }
-                val meetsThreshold = recognition.confidence >= recognitionThreshold && recognition.text.isNotBlank()
-                if (meetsThreshold) {
-                    matched = true
-                    matchedDetectionScore = candidate.score
-                    break
-                }
-            }
-        }
-
-        val bestScore = if (bestRecognitionScore == Float.NEGATIVE_INFINITY) null else bestRecognitionScore
-        val bestText = bestRecognition?.text
-        return QuickCheckResult(
-            hasText = matched,
-            detectorHit = true,
-            examinedDetections = detectionSummary.examinedDetections,
-            candidateCount = detectionSummary.candidates.size,
-            evaluatedCandidates = evaluated,
-            maxDetectionScore = detectionSummary.maxDetectionScore,
-            bestRecognitionScore = bestScore,
-            bestRecognitionText = bestText,
-            matchedDetectionScore = matchedDetectionScore
-        )
     }
 
     private fun cropTextRegion(bitmap: Bitmap, box: TextBox): Bitmap {
