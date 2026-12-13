@@ -1439,7 +1439,7 @@ class DailyMissionRunner(
             Log.d(TAG, "baseline tracker awal misi $missionNo: '$lastTrackerFp'")
         }
         var earlyCheckDone = false
-        var lastAutoFightOn = false
+        var lastAutoFightOn: Boolean
         var resurrectCount = 0
         var stuckPanelStreak = 0
         val maxResurrectPerMission = 2
@@ -1707,7 +1707,7 @@ class DailyMissionRunner(
         var submitWaitedOnce = false
         // Putaran sebelumnya berakhir dengan Submit yang berhasil? Menentukan seberapa lama
         // Fly Wing ditunggui di awal putaran ini.
-        var justSubmitted = false
+        var wingWindow = 0L
         while (done < maxMissions) {
             val no = done + 1
 
@@ -1722,8 +1722,6 @@ class DailyMissionRunner(
             // Sesudah Submit, tunggui popupnya sebentar; di luar itu cukup satu jepretan.
             // Membedakan keduanya penting: menunggu 3 detik di SETIAP putaran akan menambah
             // 3 detik mati pada putaran yang memang tidak akan pernah memunculkan wing.
-            val wingWindow = if (justSubmitted) WING_AFTER_SUBMIT_MS else 0L
-            justSubmitted = false
             hud("misi $no: cek Fly Wing")
             var flying = false
             if (tapFlyWing(wingWindow)) {
@@ -1773,7 +1771,7 @@ class DailyMissionRunner(
                             if (tapModalButtonReliable("submit", 0.30f, 0.95f, 0.30f, 0.70f, "Submit")) {
                                 done++; markActivity()
                                 Log.d(TAG, "misi $no SELESAI via jalur sudah-di-lokasi (total $done)")
-                                justSubmitted = true
+                                wingWindow = WING_AFTER_SUBMIT_MS
                                 continue
                             }
                         }
@@ -1819,7 +1817,7 @@ class DailyMissionRunner(
             // muncul TEPAT sesudah Submit, dan umurnya pendek — tidur buta 2 detik dulu bisa
             // melewatinya utuh. Poll di awal putaran berikutnya yang menjadi penantiannya,
             // dan poll itu bereaksi begitu popupnya ada, bukan sesudah waktu habis.
-            justSubmitted = true
+            wingWindow = WING_AFTER_SUBMIT_MS
         }
         Log.d(TAG, "batas maxMissions=$maxMissions tercapai")
         return done
@@ -1908,7 +1906,7 @@ class DailyMissionRunner(
         return UiScreenGraph.identify(joined).screen == ScreenId.CARNIVAL
     }
 
-    private suspend fun openCarnival(tries: Int): Boolean {
+    private suspend fun openCarnival(): Boolean {
         if (isCarnivalOpen()) return true
         if (findAndTapCarnival(1)) {
             delay(D_NAV)
@@ -1954,7 +1952,7 @@ class DailyMissionRunner(
         var mbTapped = false
         for (attempt in 1..2) {
             hud("🎪 buka Carnival")
-            if (!openCarnival(tries)) {
+            if (!openCarnival()) {
                 Log.w(TAG, "ikon Carnival tak ketemu"); return GoNowResult.FAILED
             }
             delay(D_NAV)
@@ -2307,7 +2305,7 @@ class DailyMissionRunner(
      */
     suspend fun dailyMissionsDone(): Boolean {
         hud("🎪 cek status daily")
-        if (!openCarnival(3)) {
+        if (!openCarnival()) {
             Log.w(TAG, "cek status: ikon Carnival tak ketemu -> anggap BELUM selesai")
             return false
         }

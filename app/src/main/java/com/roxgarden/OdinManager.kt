@@ -143,8 +143,8 @@ class OdinManager(
         // Ambang stamina habis: aksi gardening ROX butuh minimal 10 stamina, jadi < 10
         // berarti stamina tidak cukup untuk berkebun dan bot bisa langsung membakar Odin.
         const val STAMINA_EMPTY_THRESHOLD = 10
-        private val STAMINA_FRAC_REGEX = Regex("""(\d+)\s*/\s*(\d+)""")
-        private val LEADING_O_SLASH_REGEX = Regex("""(?i)\bo(?=\s*/)""")
+        internal val STAMINA_FRAC_REGEX = Regex("""(\d+)\s*/\s*(\d+)""")
+        internal val LEADING_O_SLASH_REGEX = Regex("""(?i)\bo(?=\s*/)""")
 
         // Modal Profil Karakter (ketuk avatar kiri-atas):
         //   - Avatar kiri-atas: (0.062, 0.110)
@@ -205,7 +205,7 @@ class OdinManager(
     }
 
     /** Parse pecahan "cur/max" untuk bar Stamina; bila label tak terbaca, batasi max kelipatan 500. */
-    private fun parseStaminaFraction(text: String, allowAnyMax: Boolean): Pair<Int, Int>? {
+    internal fun parseStaminaFraction(text: String, allowAnyMax: Boolean): Pair<Int, Int>? {
         val fixed = LEADING_O_SLASH_REGEX.replace(text, "0")
         val m = STAMINA_FRAC_REGEX.find(fixed) ?: return null
         val cur = m.groupValues[1].toIntOrNull() ?: return null

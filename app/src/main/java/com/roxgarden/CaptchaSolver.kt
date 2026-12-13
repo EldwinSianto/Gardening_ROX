@@ -686,32 +686,34 @@ class CaptchaSolver(
             performTap(confirmX + (-8..8).random(), confirmY + (-8..8).random(), "Captcha:confirm")
             Log.d(TAG, "CAPTCHA: Tap Confirm #${attempt + 1}")
 
-            handler.postDelayed({
-                if (!isRunning()) return@postDelayed
-                captchaJob = scope.launch verify@{
-                    if (!isRunning()) return@verify
-                    val bitmap = captureScreen() ?: run {
-                        if (isRunning()) {
-                            onIncrementFail()
-                            handler.post { onResumeAfterDelayOrStop(2000) }
+            handler.postDelayed(object : Runnable {
+                override fun run() {
+                    if (!isRunning()) return
+                    captchaJob = scope.launch verify@{
+                        if (!isRunning()) return@verify
+                        val bitmap = captureScreen() ?: run {
+                            if (isRunning()) {
+                                onIncrementFail()
+                                handler.post { onResumeAfterDelayOrStop(2000) }
+                            }
+                            return@verify
                         }
-                        return@verify
-                    }
-                    if (!isRunning()) {
+                        if (!isRunning()) {
+                            if (!bitmap.isRecycled) bitmap.recycle()
+                            return@verify
+                        }
+                        val stillCaptcha = detectCaptchaPopup(bitmap)
                         if (!bitmap.isRecycled) bitmap.recycle()
-                        return@verify
-                    }
-                    val stillCaptcha = detectCaptchaPopup(bitmap)
-                    if (!bitmap.isRecycled) bitmap.recycle()
-                    handler.post {
-                        if (!isRunning()) return@post
-                        if (!stillCaptcha) {
-                            Log.d(TAG, "CAPTCHA: Sukses! Popup hilang setelah ${attempt + 1} tap")
-                            onResetFail()
-                            onResumeAfterDelay(1000)
-                            return@post
+                        handler.post {
+                            if (!isRunning()) return@post
+                            if (!stillCaptcha) {
+                                Log.d(TAG, "CAPTCHA: Sukses! Popup hilang setelah ${attempt + 1} tap")
+                                onResetFail()
+                                onResumeAfterDelay(1000)
+                                return@post
+                            }
+                            tapConfirmUntilDone(confirmX, confirmY, attempt + 1, 800)
                         }
-                        tapConfirmUntilDone(confirmX, confirmY, attempt + 1, 800)
                     }
                 }
             }, 1200)

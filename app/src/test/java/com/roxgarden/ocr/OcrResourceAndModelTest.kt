@@ -61,16 +61,15 @@ class OcrResourceAndModelTest {
         val inp = FakeCloseable()
         val out = FakeCloseable()
 
-        try {
+        val thrown = runCatching {
             TextRecognizer.runWithAutoClose(
                 createInput = { inp },
                 runSession = { out },
                 decode = { throw RuntimeException("decode failed") }
             )
-            fail("Seharusnya melempar RuntimeException")
-        } catch (e: RuntimeException) {
-            assertEquals("decode failed", e.message)
-        }
+        }.exceptionOrNull()
+        assertTrue("Seharusnya melempar RuntimeException", thrown is RuntimeException)
+        assertEquals("decode failed", thrown?.message)
 
         assertEquals("output wajib ditutup saat decode error", 1, out.closedCount)
         assertEquals("inputTensor wajib ditutup saat decode error", 1, inp.closedCount)

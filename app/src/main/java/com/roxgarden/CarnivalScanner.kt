@@ -71,7 +71,7 @@ class CarnivalScanner(
         private const val D_SETTLE = 1200L
         private const val D_OPEN = 1600L
         private const val CACHE_TTL_MS = 15 * 60_000L
-        private val FRAC_REGEX = Regex("""(\d{1,2})\s*/\s*(\d{1,2})""")
+        internal val FRAC_REGEX = Regex("""(\d{1,2})\s*/\s*(\d{1,2})""")
 
         // Terukur di screenshot Carnival asli: centang hijau ✓ = ~6.40% piksel kotak badge,
         // sedangkan kartu yang belum selesai = 0.00%.
@@ -114,7 +114,7 @@ class CarnivalScanner(
     private val tmplCache = mutableMapOf<String, Bitmap?>()
     @Volatile private var cachedSnapshot: CarnivalSnapshot? = null
 
-    private fun norm(s: String): String = s.lowercase().filter { it.isLetterOrDigit() }
+    internal fun norm(s: String): String = s.lowercase().filter { it.isLetterOrDigit() }
 
     private fun getTemplate(path: String): Bitmap? =
         tmplCache.getOrPut(path) { loadAsset(path) }
@@ -251,7 +251,7 @@ class CarnivalScanner(
         return UiScreenGraph.identify(joined).screen == ScreenId.CARNIVAL
     }
 
-    private suspend fun openCarnival(tries: Int): Boolean {
+    private suspend fun openCarnival(): Boolean {
         if (isCarnivalPanelOpen()) return true
         if (findAndTapCarnival(1)) {
             delay(D_OPEN)
@@ -378,11 +378,13 @@ class CarnivalScanner(
                 }
             }
             val cocCheck = hasGreenCheckmark(screen, cocX, cocY, "CoC")
-            val cocDone = if (cocCur != null && cocMax != null && cocCur!! < cocMax!!) false
-            else cocCheck || (cocCur != null && cocMax != null && cocCur!! >= cocMax!!)
+            val cocCurVal = cocCur
+            val cocMaxVal = cocMax
+            val cocDone = if (cocCurVal != null && cocMaxVal != null && cocCurVal < cocMaxVal) false
+            else cocCheck || (cocCurVal != null && cocMaxVal != null && cocCurVal >= cocMaxVal)
             val cocRem = when {
                 cocDone -> 0
-                cocCur != null && cocMax != null -> (cocMax!! - cocCur!!).coerceAtLeast(0)
+                cocCurVal != null && cocMaxVal != null -> (cocMaxVal - cocCurVal).coerceAtLeast(0)
                 else -> 10
             }
             tasks[CarnivalTaskId.CHAMBER_OF_COMMERCE] = CarnivalTaskStatus(
@@ -430,11 +432,13 @@ class CarnivalScanner(
                 }
             }
             val goCheck = hasGreenCheckmark(screen, goX, goY, "GuildOrders")
-            val goDone = if (goCur != null && goMax != null && goCur!! < goMax!!) false
-            else goCheck || (goCur != null && goMax != null && goCur!! >= goMax!!)
+            val goCurVal = goCur
+            val goMaxVal = goMax
+            val goDone = if (goCurVal != null && goMaxVal != null && goCurVal < goMaxVal) false
+            else goCheck || (goCurVal != null && goMaxVal != null && goCurVal >= goMaxVal)
             val goRem = when {
                 goDone -> 0
-                goCur != null && goMax != null -> (goMax!! - goCur!!).coerceAtLeast(0)
+                goCurVal != null && goMaxVal != null -> (goMaxVal - goCurVal).coerceAtLeast(0)
                 else -> 8
             }
             tasks[CarnivalTaskId.GUILD_ORDERS] = CarnivalTaskStatus(
@@ -464,7 +468,7 @@ class CarnivalScanner(
         }
 
         hud("🎪 cek status Carnival")
-        if (!openCarnival(3)) {
+        if (!openCarnival()) {
             Log.w(TAG, "ikon Carnival tidak ditemukan")
             return CarnivalSnapshot(false, emptyMap(), todayKey, nowMs)
         }
