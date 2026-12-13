@@ -1,4 +1,4 @@
-package com.roxgarden
+package com.roxgarden.garden
 
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

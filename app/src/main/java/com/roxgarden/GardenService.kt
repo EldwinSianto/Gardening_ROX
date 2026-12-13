@@ -28,9 +28,9 @@ import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import com.roxgarden.ocr.ModelManager
-import com.roxgarden.GardenScreenAnalyzer.GameStatus
-import com.roxgarden.GardenScreenAnalyzer.GardeningMode
-import com.roxgarden.GardenScreenAnalyzer.StatusType
+import com.roxgarden.garden.GardenScreenAnalyzer.GameStatus
+import com.roxgarden.garden.GardenScreenAnalyzer.GardeningMode
+import com.roxgarden.garden.GardenScreenAnalyzer.StatusType
 import com.roxgarden.ocr.OcrProcessor
 import com.roxgarden.ocr.TextBox
 import kotlinx.coroutines.CoroutineScope
@@ -54,6 +54,14 @@ import com.roxgarden.core.BotOrchestrator
 import com.roxgarden.core.BotPhase
 import com.roxgarden.core.PerfStats
 import com.roxgarden.core.TapTracker
+import com.roxgarden.garden.CityNavigator
+import com.roxgarden.garden.GardenPlanner
+import com.roxgarden.garden.GardenScreenAnalyzer
+import com.roxgarden.garden.HarvestRunner
+import com.roxgarden.garden.PlantCatalog
+import com.roxgarden.garden.PlantConfig
+import com.roxgarden.garden.PlantDef
+import com.roxgarden.garden.WeatherScanner
 
 class GardenService : AccessibilityService() {
 

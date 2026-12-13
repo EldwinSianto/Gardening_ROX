@@ -1,6 +1,6 @@
-package com.roxgarden
+package com.roxgarden.garden
 
-import com.roxgarden.CityNavigator.Companion.ScrollDirection
+import com.roxgarden.garden.CityNavigator.Companion.ScrollDirection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

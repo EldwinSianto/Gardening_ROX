@@ -1,11 +1,11 @@
-package com.roxgarden
+package com.roxgarden.garden
 
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Handler
 import android.util.Log
-import com.roxgarden.GardenScreenAnalyzer.GameStatus
-import com.roxgarden.GardenScreenAnalyzer.StatusType
+import com.roxgarden.garden.GardenScreenAnalyzer.GameStatus
+import com.roxgarden.garden.GardenScreenAnalyzer.StatusType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,6 +17,7 @@ import com.roxgarden.core.BotConfig
 import com.roxgarden.core.BotOrchestrator
 import com.roxgarden.core.PerfStats
 import com.roxgarden.core.UiScreenGraph
+import com.roxgarden.CarnivalScanner
 
 /**
  * Ekstraksi dari GardenService: siklus utama panen (`gardenLoop`), fast-path orb + audit async,

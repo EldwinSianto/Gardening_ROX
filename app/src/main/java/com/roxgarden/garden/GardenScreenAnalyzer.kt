@@ -1,4 +1,4 @@
-package com.roxgarden
+package com.roxgarden.garden
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -12,6 +12,7 @@ import com.roxgarden.ui.DebugOverlayManager
 import com.roxgarden.core.PerfStats
 import com.roxgarden.core.ScreenId
 import com.roxgarden.core.UiScreenGraph
+import com.roxgarden.OdinManager
 
 /**
  * Ekstraksi dari GardenService: analisis status layar panen (OCR area gardening, pita tengah,
