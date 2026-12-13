@@ -47,6 +47,8 @@ import com.roxgarden.io.TouchDispatcher
 import com.roxgarden.ui.BotHud
 import com.roxgarden.ui.DebugOverlayManager
 import com.roxgarden.ui.FloatingControlManager
+import com.roxgarden.ui.ServiceNotificationHelper
+import com.roxgarden.core.ServiceDiagnostics
 import com.roxgarden.captcha.CaptchaSolver
 import com.roxgarden.core.BotConfig
 import com.roxgarden.core.BotDecision
@@ -210,7 +212,7 @@ class GardenService : AccessibilityService() {
             capture = { captureScreen() },
             tap = { x, y -> performTap(x, y, "Weather") },
             swipe = { x1, y1, x2, y2, dur -> performSwipe(x1, y1, x2, y2, dur) },
-            regionPx = { id, bmp -> regionPx(id, bmp) },
+            regionPx = { id, bmp -> screenAnalyzer.regionPx(id, bmp) },
             loadAsset = { path ->
                 try { android.graphics.BitmapFactory.decodeStream(assets.open(path)) }
                 catch (_: Throwable) { null }
@@ -236,7 +238,7 @@ class GardenService : AccessibilityService() {
             },
             tapFrac = { fx, fy -> performTap(fx * screenWidth, fy * screenHeight, "CityNav:frac") },
             swipe = { x1, y1, x2, y2, dur -> performSwipe(x1, y1, x2, y2, dur) },
-            regionPx = { id, bmp -> regionPx(id, bmp) },
+            regionPx = { id, bmp -> screenAnalyzer.regionPx(id, bmp) },
             back = { performGlobalAction(GLOBAL_ACTION_BACK) },
             saveGridOrders = { raw ->
                 getSharedPreferences("plant_grid_order", MODE_PRIVATE).edit()
@@ -524,8 +526,8 @@ class GardenService : AccessibilityService() {
             },
             scanCarnival = { force -> carnivalScanner.scan(force) },
             isOdinBurnInCooldown = { System.currentTimeMillis() < odinBurnCooldownUntilMs },
-            isInGardenWindow = { shouldGardenNow() },
-            millisUntilNextGardenWindow = { millisUntilNextWindow() },
+            isInGardenWindow = { screenAnalyzer.shouldGardenNow() },
+            millisUntilNextGardenWindow = { screenAnalyzer.millisUntilNextWindow() },
             isHuntInCooldown = { System.currentTimeMillis() < huntCooldownUntilMs },
             isGuildOrdersInCooldown = { System.currentTimeMillis() < guildOrderCooldownUntilMs },
             isDailyMissionInCooldown = { System.currentTimeMillis() < dailyMissionCooldownUntilMs },
@@ -560,10 +562,10 @@ class GardenService : AccessibilityService() {
             getCaptchaStatusHint = { captchaStatusHint },
             captureScreen = { captureScreen() },
             performTap = { x, y, src -> performTap(x, y, src) },
-            regionPx = { id, bmp -> regionPx(id, bmp) },
-            ocrRegion = { proc, bmp, id -> ocrRegion(proc, bmp, id) },
-            ocrGardeningArea = { proc, bmp -> ocrGardeningArea(proc, bmp) },
-            findTemplateNear = { s, t, c, r, th, lbl -> findTemplateNear(s, t, c, r, th, lbl) },
+            regionPx = { id, bmp -> screenAnalyzer.regionPx(id, bmp) },
+            ocrRegion = { proc, bmp, id -> screenAnalyzer.ocrRegion(proc, bmp, id) },
+            ocrGardeningArea = { proc, bmp -> screenAnalyzer.ocrGardeningArea(proc, bmp) },
+            findTemplateNear = { s, t, c, r, th, lbl -> screenAnalyzer.findTemplateNear(s, t, c, r, th, lbl) },
             onInterceptTriggered = {
                 loopGeneration++
                 gardenAuxJob?.cancel()
@@ -691,114 +693,13 @@ class GardenService : AccessibilityService() {
                 val decision = orchestrator.decide(isAlreadyAtGarden, lastReadStamina, lastReadStaminaMax)
                 if (!isRunning) return@launch
                 when (decision) {
-                    is BotDecision.BurnOdin -> {
-                        atMonsterSpot = false
-                        odinDrainPending = decision.odin >= BotConfig.load(this@GardenService).odinHighThreshold
-                        hud("🔥 isi stamina (${decision.stamCur}/${decision.stamMax}) via Odin")
-                        gardenPaused = false
-                        handler.post {
-                            if (isRunning) {
-                                startOdinBurn(
-                                    staminaDeficit = decision.deficit,
-                                    monsterSlotIndex = decision.monsterSlotIndex
-                                )
-                            }
-                        }
-                    }
-                    is BotDecision.RunDailyMission -> {
-                        atMonsterSpot = false
-                        try { odinManager.ensureAutoFightOff() } catch (_: Throwable) {}
-                        orchestrator.setPhase(BotPhase.DAILY_MISSION)
-                        gardenPaused = false
-                        handler.post {
-                            if (isRunning) startDailyMission(decision.remaining)
-                        }
-                    }
-                    is BotDecision.RunGuildOrders -> {
-                        atMonsterSpot = false
-                        try { odinManager.ensureAutoFightOff() } catch (_: Throwable) {}
-                        orchestrator.setPhase(BotPhase.GUILD_ORDERS)
-                        gardenPaused = false
-                        handler.post {
-                            if (isRunning) startGuildOrders(decision.remaining)
-                        }
-                    }
-                    is BotDecision.HuntMonster -> {
-                        gardenPaused = false
-                        handler.post {
-                            if (isRunning) {
-                                startHuntMonster(
-                                    reason = decision.reason,
-                                    durationMs = decision.durationMs,
-                                    monsterSlotIndex = decision.monsterSlotIndex,
-                                    waitForGardenWindow = decision.waitForGardenWindow
-                                )
-                            }
-                        }
-                    }
-                    is BotDecision.StartGardening -> {
-                        atMonsterSpot = false
-                        odinDrainPending = decision.highOdin
-                        orchestrator.setPhase(BotPhase.GARDENING)
-                        var navOk = true
-                        if (decision.needsNavigate && isRunning) {
-                            navOk = false
-                            try {
-                                odinManager.ensureAutoFightOff()
-                                currentCity = null
-                                currentPlantId = null
-                                reloadPlantSelection()
-                                if (weatherScanner.shouldScan() && isRunning) {
-                                    hud("🌦 scan cuaca dulu...")
-                                    weatherScanner.scan()
-                                }
-                                for (navTry in 1..2) {
-                                    if (!isRunning) break
-                                    navOk = planAndNavigate(allowFallback = true)
-                                    if (navOk) break
-                                    if (navTry < 2 && isRunning) {
-                                        Log.w(TAG, "navigasi ke kebun gagal (percobaan $navTry/2) -> tutup panel & coba lagi")
-                                        try { cityNavigator.closePanels() } catch (_: Throwable) {}
-                                        kotlinx.coroutines.delay(3000)
-                                    }
-                                }
-                            } catch (t: Throwable) {
-                                Log.w(TAG, "navigasi ke kebun gagal: ${t.message}")
-                                navOk = false
-                            }
-                        }
-                        if (decision.needsNavigate && !navOk && isRunning) {
-                            // Jangan pernah jalankan gardenLoop di map monster kalau navigasi gagal.
-                            orchestrator.setPhase(BotPhase.IDLE_WAIT)
-                            hud("⚠ gagal ke kebun, ulang 30d")
-                            gardenPaused = false
-                            val wake = Runnable {
-                                if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden = false)
-                            }
-                            idleWakeupRunnable = wake
-                            handler.postDelayed(wake, 30_000L)
-                            return@launch
-                        }
-                        if (isRunning) {
-                            markGardenActivity()
-                            gardenPaused = false
-                            handler.post {
-                                if (isRunning) handler.postDelayed(gardenLoop, 2000)
-                            }
-                        } else {
-                            gardenPaused = false
-                        }
-                    }
-                    is BotDecision.IdleWait -> {
-                        orchestrator.setPhase(BotPhase.IDLE_WAIT)
-                        hud("⏳ ${decision.reason} (${decision.waitMs / 1000}s)")
-                        gardenPaused = false
-                        val wake = Runnable {
-                            if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden)
-                        }
-                        idleWakeupRunnable = wake
-                        handler.postDelayed(wake, decision.waitMs)
-                    }
+                    is BotDecision.BurnOdin -> executeBurnOdinDecision(decision)
+                    is BotDecision.RunDailyMission -> executeDailyMissionDecision(decision)
+                    is BotDecision.RunGuildOrders -> executeGuildOrdersDecision(decision)
+                    is BotDecision.HuntMonster -> executeHuntDecision(decision)
+                    is BotDecision.StartGardening ->
+                        if (executeGardeningDecision(decision)) return@launch
+                    is BotDecision.IdleWait -> executeIdleWaitDecision(decision, isAlreadyAtGarden)
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
                 gardenPaused = false
@@ -813,6 +714,127 @@ class GardenService : AccessibilityService() {
                 floatingControl?.refreshState()
             }
         }
+    }
+
+    private suspend fun executeBurnOdinDecision(decision: BotDecision.BurnOdin) {
+        atMonsterSpot = false
+        odinDrainPending = decision.odin >= BotConfig.load(this@GardenService).odinHighThreshold
+        hud("🔥 isi stamina (${decision.stamCur}/${decision.stamMax}) via Odin")
+        gardenPaused = false
+        handler.post {
+            if (isRunning) {
+                startOdinBurn(
+                    staminaDeficit = decision.deficit,
+                    monsterSlotIndex = decision.monsterSlotIndex
+                )
+            }
+        }
+    }
+
+    private suspend fun executeDailyMissionDecision(decision: BotDecision.RunDailyMission) {
+        atMonsterSpot = false
+        try { odinManager.ensureAutoFightOff() } catch (_: Throwable) {}
+        orchestrator.setPhase(BotPhase.DAILY_MISSION)
+        gardenPaused = false
+        handler.post {
+            if (isRunning) startDailyMission(decision.remaining)
+        }
+    }
+
+    private suspend fun executeGuildOrdersDecision(decision: BotDecision.RunGuildOrders) {
+        atMonsterSpot = false
+        try { odinManager.ensureAutoFightOff() } catch (_: Throwable) {}
+        orchestrator.setPhase(BotPhase.GUILD_ORDERS)
+        gardenPaused = false
+        handler.post {
+            if (isRunning) startGuildOrders(decision.remaining)
+        }
+    }
+
+    private suspend fun executeHuntDecision(decision: BotDecision.HuntMonster) {
+        gardenPaused = false
+        handler.post {
+            if (isRunning) {
+                startHuntMonster(
+                    reason = decision.reason,
+                    durationMs = decision.durationMs,
+                    monsterSlotIndex = decision.monsterSlotIndex,
+                    waitForGardenWindow = decision.waitForGardenWindow
+                )
+            }
+        }
+    }
+
+    /** Return true bila alur berhenti di sini (navigasi gagal -> idle wait), false bila lanjut ke gardenLoop. */
+    private suspend fun executeGardeningDecision(decision: BotDecision.StartGardening): Boolean {
+        atMonsterSpot = false
+        odinDrainPending = decision.highOdin
+        orchestrator.setPhase(BotPhase.GARDENING)
+        val navOk = navigateToGardenIfNeeded(decision)
+        if (decision.needsNavigate && !navOk && isRunning) {
+            // Jangan pernah jalankan gardenLoop di map monster kalau navigasi gagal.
+            orchestrator.setPhase(BotPhase.IDLE_WAIT)
+            hud("⚠ gagal ke kebun, ulang 30d")
+            gardenPaused = false
+            val wake = Runnable {
+                if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden = false)
+            }
+            idleWakeupRunnable = wake
+            handler.postDelayed(wake, 30_000L)
+            return true
+        }
+        if (isRunning) {
+            markGardenActivity()
+            gardenPaused = false
+            handler.post {
+                if (isRunning) handler.postDelayed(gardenLoop, 2000)
+            }
+        } else {
+            gardenPaused = false
+        }
+        return false
+    }
+
+    private suspend fun navigateToGardenIfNeeded(decision: BotDecision.StartGardening): Boolean {
+        var navOk = true
+        if (decision.needsNavigate && isRunning) {
+            navOk = false
+            try {
+                odinManager.ensureAutoFightOff()
+                currentCity = null
+                currentPlantId = null
+                reloadPlantSelection()
+                if (weatherScanner.shouldScan() && isRunning) {
+                    hud("🌦 scan cuaca dulu...")
+                    weatherScanner.scan()
+                }
+                for (navTry in 1..2) {
+                    if (!isRunning) break
+                    navOk = planAndNavigate(allowFallback = true)
+                    if (navOk) break
+                    if (navTry < 2 && isRunning) {
+                        Log.w(TAG, "navigasi ke kebun gagal (percobaan $navTry/2) -> tutup panel & coba lagi")
+                        try { cityNavigator.closePanels() } catch (_: Throwable) {}
+                        kotlinx.coroutines.delay(3000)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "navigasi ke kebun gagal: ${t.message}")
+                navOk = false
+            }
+        }
+        return navOk
+    }
+
+    private suspend fun executeIdleWaitDecision(decision: BotDecision.IdleWait, isAlreadyAtGarden: Boolean) {
+        orchestrator.setPhase(BotPhase.IDLE_WAIT)
+        hud("⏳ ${decision.reason} (${decision.waitMs / 1000}s)")
+        gardenPaused = false
+        val wake = Runnable {
+            if (isRunning) launchOrchestratorDecide(isAlreadyAtGarden)
+        }
+        idleWakeupRunnable = wake
+        handler.postDelayed(wake, decision.waitMs)
     }
 
     private fun startHuntMonster(
@@ -839,7 +861,7 @@ class GardenService : AccessibilityService() {
                     shouldStop = {
                         !isRunning || orchestrator.hasDayRolledOver() ||
                             (waitForGardenWindow &&
-                                (shouldGardenNow() || millisUntilNextWindow() <= BotOrchestrator.HUNT_RETURN_LEAD_MS))
+                                (screenAnalyzer.shouldGardenNow() || screenAnalyzer.millisUntilNextWindow() <= BotOrchestrator.HUNT_RETURN_LEAD_MS))
                     }
                 )
             } catch (_: kotlinx.coroutines.CancellationException) {
@@ -1468,64 +1490,19 @@ class GardenService : AccessibilityService() {
 
     private fun setupMediaProjection(data: Intent) = screenCapturer.setupMediaProjection(data)
 
-    private fun buildNotification(): Notification {
-        val channelId = "roxgarden_channel"
-        val channel = NotificationChannel(channelId, "RoxGarden Service", NotificationManager.IMPORTANCE_LOW)
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        return Notification.Builder(this, channelId)
-            .setContentTitle("RoxGarden")
-            .setContentText("Gardening berjalan...")
-            .setSmallIcon(android.R.drawable.ic_menu_crop)
-            .build()
-    }
+    // Notifikasi (foreground, alert, capture mati, auto-resume) dipindah ke
+    // ServiceNotificationHelper (Extract Class) — teks & ID tidak berubah.
+    private val notificationHelper by lazy { ServiceNotificationHelper(this) }
 
-    // Notifikasi alert (importance HIGH) yang membuka app saat di-tap.
-    private fun postAlert(title: String, text: String, bigText: String) {
-        val channelId = "roxgarden_alert"
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel(channelId, "RoxGarden Alert", NotificationManager.IMPORTANCE_HIGH)
-        )
-        val tapIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val pi = android.app.PendingIntent.getActivity(
-            this, 0, tapIntent,
-            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
-        )
-        val notif = Notification.Builder(this, channelId)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(bigText))
-            .setSmallIcon(android.R.drawable.stat_notify_error)
-            .setContentIntent(pi)
-            .setAutoCancel(true)
-            .build()
-        nm.notify(2, notif)
-    }
+    private fun buildNotification(): Notification = notificationHelper.buildNotification()
+
+    private fun postAlert(title: String, text: String, bigText: String) =
+        notificationHelper.postAlert(title, text, bigText)
 
     // Screen capture mati (projection putus) padahal loop masih jalan.
-    private fun notifyCaptureDead() {
-        Log.w(TAG, "Screen capture mati $captureFailStreak× beruntun → notifikasi user")
-        postAlert(
-            "⚠️ Screen capture mati",
-            "MediaProjection putus — buka app & tekan START GARDENING lagi.",
-            "Bot tidak bisa membaca layar (capture gagal $captureFailStreak× beruntun). " +
-            "Buka RoxGarden, tekan STOP lalu START GARDENING, dan izinkan screen capture."
-        )
-    }
+    private fun notifyCaptureDead() = notificationHelper.notifyCaptureDead(captureFailStreak)
 
-    // Proses bot sempat dibunuh sistem → sudah bangkit sendiri (capture root/screenshot API
-    // tak butuh izin ulang). Notifikasi ini informasional — kalau sering muncul, sistemnya
-    // memang agresif membunuh (RAM sempit / battery optimization).
-    private fun notifyAutoResumed() {
-        postAlert(
-            "✅ Bot bangkit sendiri",
-            "Proses sempat dibunuh sistem — bot sudah jalan lagi otomatis.",
-            "Tidak perlu tindakan. Kalau notifikasi ini sering muncul, kecualikan RoxGarden dari " +
-            "battery optimization dan pastikan RAM device cukup."
-        )
-    }
+    private fun notifyAutoResumed() = notificationHelper.notifyAutoResumed()
 
     // Instrumentasi timing — sebelum ini tidak ada satu pun pengukuran di kode, jadi semua
     // konstanta delay adalah tebakan. Dibaca lewat HUD (baris bawah) & dialog DIAGNOSA.
@@ -1549,48 +1526,58 @@ class GardenService : AccessibilityService() {
             sb.appendLine("Display game: id=$gameDisplayId, asli ${touchDispatcher.realScreenWidth.toInt()}×${touchDispatcher.realScreenHeight.toInt()}")
 
             val bmp = captureScreen()
-            if (bmp == null) {
-                sb.appendLine("Capture: GAGAL ← INI MASALAHNYA")
-                if (Build.VERSION.SDK_INT < 30 && !root)
-                    sb.appendLine("  Android <11 tanpa root: nyalakan ROOT di panel cloud phone, atau STOP→START dan izinkan screen capture")
-                if (Build.VERSION.SDK_INT < 30 && root)
-                    sb.appendLine("  Root ada tapi screencap gagal — cek apakah su benar-benar di-grant untuk RoxGarden")
-            } else {
-                val varc = frameVariance(bmp)
-                sb.appendLine("Capture: OK via ${screenCapturer.lastCaptureSource}")
-                sb.appendLine("  kanonik ${bmp.width}×${bmp.height}, variance=${"%.0f".format(varc)}" +
-                    if (varc < 1.0) " ← LAYAR BLANK (capture jalan tapi isinya kosong)" else "")
+            var captureSource = ""
+            var captureWidth = 0
+            var captureHeight = 0
+            var captureVariance = 0.0
+            var ocrReadyForReport = false
+            var ocrText = ""
+            if (bmp != null) {
+                captureVariance = frameVariance(bmp)
+                captureSource = screenCapturer.lastCaptureSource
+                captureWidth = bmp.width
+                captureHeight = bmp.height
                 val ocr = ocrProcessor
                 if (ocr == null) {
-                    sb.appendLine("OCR: BELUM SIAP (model masih loading / gagal load)")
+                    ocrReadyForReport = false
                 } else {
-                    val txt = try {
+                    ocrReadyForReport = true
+                    ocrText = try {
                         ocr.processImage(bmp, includeAllConfidenceScores = true)
                             .texts.take(12).joinToString(" | ")
                     } catch (t: Throwable) { "ERROR: ${t.message}" }
-                    sb.appendLine("OCR baca: ${txt.ifBlank { "(kosong — game tidak terlihat?)" }}")
                 }
                 bmp.recycle()
             }
-            sb.appendLine("Mode: ${currentMode()}, dalam window gardening: ${if (shouldGardenNow()) "YA" else "TIDAK"}")
-            sb.appendLine("Fase aktif: ${orchestrator.phase.badge}")
-            sb.appendLine("Config: ${BotConfig.summary(BotConfig.load(this@GardenService))}")
-            sb.appendLine("Carnival: ${carnivalScanner.lastSummary()}")
-            // Timing per langkah — di device tanpa adb ini pengganti logcat untuk menilai
-            // di mana waktu siklus sebenarnya habis.
-            sb.appendLine("Shell root persisten: ${if (screenCapturer.isRootShellOpen) "AKTIF" else "tidak (pakai fork per-capture)"}")
-            sb.appendLine("Jalur tap: ${rootTouch.statusSummary(root, gameDisplayId)}")
-            sb.appendLine("Timing per langkah:")
-            sb.appendLine(perf.report())
-            sb.appendLine(harvestRunner.pickupReportLine())
-            val audit = perf.countersReport()
-            if (audit.isNotEmpty()) {
-                sb.appendLine("Audit template vs OCR (fast-path):")
-                sb.appendLine(audit)
-            }
-            sb.appendLine("Riwayat 15 tap terakhir:")
-            sb.appendLine(tapTracker.recentReport(15))
-            cb(sb.toString())
+            val report = ServiceDiagnostics.formatReport(
+                ServiceDiagnostics.DiagnosticsSnapshot(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    release = Build.VERSION.RELEASE,
+                    botRunning = isRunning,
+                    root = root,
+                    gameDisplayId = gameDisplayId,
+                    realScreenWidth = touchDispatcher.realScreenWidth.toInt(),
+                    realScreenHeight = touchDispatcher.realScreenHeight.toInt(),
+                    captureOk = bmp != null,
+                    captureSource = captureSource,
+                    captureWidth = captureWidth,
+                    captureHeight = captureHeight,
+                    captureVariance = captureVariance,
+                    ocrReady = ocrReadyForReport,
+                    ocrText = ocrText,
+                    mode = screenAnalyzer.currentMode().toString(),
+                    inGardeningWindow = screenAnalyzer.shouldGardenNow(),
+                    phaseBadge = orchestrator.phase.badge,
+                    configSummary = BotConfig.summary(BotConfig.load(this@GardenService)),
+                    carnivalSummary = carnivalScanner.lastSummary(),
+                    rootShellOpen = screenCapturer.isRootShellOpen,
+                    tapPathSummary = rootTouch.statusSummary(root, gameDisplayId),
+                    timingReport = perf.report(),
+                    pickupReportLine = harvestRunner.pickupReportLine(),
+                    auditReport = perf.countersReport()
+                )
+            )
+            cb(report + tapTracker.recentReport(15))
         }
     }
 
@@ -1661,7 +1648,7 @@ class GardenService : AccessibilityService() {
             ocrProcessorProvider = { ocrProcessor },
             debugOverlayProvider = { debugOverlay },
             odinManagerProvider = { odinManager },
-            looksLikeCaptcha = { t -> looksLikeCaptcha(t) },
+            looksLikeCaptcha = { t -> captchaSolver.looksLikeCaptchaText(t) },
             onCaptchaStatusHint = { h -> captchaStatusHint = h },
             onInvalidateRootDisplay = { screenCapturer.invalidateRootDisplay() },
             getNoopTapStreak = { harvestRunner.noopTapStreak },
@@ -1675,15 +1662,6 @@ class GardenService : AccessibilityService() {
         )
     }
 
-    private fun regionPx(id: String, bitmap: Bitmap): IntArray? = screenAnalyzer.regionPx(id, bitmap)
-    private fun currentMode(): GardeningMode = screenAnalyzer.currentMode()
-    private fun shouldGardenNow(): Boolean = screenAnalyzer.shouldGardenNow()
-    private fun millisUntilNextWindow(): Long = screenAnalyzer.millisUntilNextWindow()
-    private fun ocrRegion(processor: OcrProcessor, bitmap: Bitmap, regionId: String): String = screenAnalyzer.ocrRegion(processor, bitmap, regionId)
-    private fun ocrGardeningArea(processor: OcrProcessor, bitmap: Bitmap): String = screenAnalyzer.ocrGardeningArea(processor, bitmap)
-    private fun findTemplateNear(screen: Bitmap, tmpl: Bitmap, center: Pair<Float, Float>, margin: Int, threshold: Double, tag: String): Pair<Float, Float>? =
-        screenAnalyzer.findTemplateNear(screen, tmpl, center, margin, threshold, tag)
-    private fun looksLikeCaptcha(text: String): Boolean = captchaSolver.looksLikeCaptchaText(text)
     private fun performTap(x: Float, y: Float, source: String = "unknown") =
         touchDispatcher.performTap(x, y, source)
 
