@@ -1,5 +1,8 @@
 package com.roxgarden.daily
 
+import com.roxgarden.core.CarnivalSnapshot
+import com.roxgarden.core.CarnivalTaskId
+import com.roxgarden.core.CarnivalTaskStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull

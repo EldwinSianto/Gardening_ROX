@@ -5,37 +5,11 @@ import android.util.Log
 import com.roxgarden.ocr.OcrProcessor
 import kotlinx.coroutines.delay
 import com.roxgarden.core.BotConfig
+import com.roxgarden.core.CarnivalSnapshot
+import com.roxgarden.core.CarnivalTaskId
+import com.roxgarden.core.CarnivalTaskStatus
 import com.roxgarden.core.ScreenId
 import com.roxgarden.core.UiScreenGraph
-
-enum class CarnivalTaskId(val label: String) {
-    MISSION_BOARD("Mission Board"),
-    CHAMBER_OF_COMMERCE("Chamber of Commerce"),
-    GUILD_ORDERS("Guild Orders")
-}
-
-data class CarnivalTaskStatus(
-    val id: CarnivalTaskId,
-    val done: Boolean,
-    val current: Int?,
-    val max: Int?,
-    val remaining: Int,
-    val cardX: Float?,
-    val cardY: Float?
-)
-
-data class CarnivalSnapshot(
-    val panelOpen: Boolean,
-    val tasks: Map<CarnivalTaskId, CarnivalTaskStatus>,
-    val dayKey: String,
-    val scannedAtMs: Long
-) {
-    fun isTaskDone(id: CarnivalTaskId): Boolean = tasks[id]?.done == true
-
-    fun remainingFor(id: CarnivalTaskId, defaultMax: Int = 10): Int =
-        tasks[id]?.remaining ?: defaultMax
-}
-
 /**
  * Pemindai status tugas harian lewat panel Carnival.
  *
