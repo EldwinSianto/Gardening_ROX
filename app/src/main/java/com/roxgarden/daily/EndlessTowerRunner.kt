@@ -756,8 +756,13 @@ class EndlessTowerRunner(
                 norm(it.text).contains("pleaseselectstartingfloor")
         }
         if (alreadyOnByalan && !alreadyAtStoneDialog) {
-            Log.d(TAG, "Sudah di Byalan Island -> coba tap Endless Stone langsung")
-            tap(0.545f, 0.480f)
+            Log.d(TAG, "Sudah di Byalan Island -> cari label batu Endless Stone via OCR")
+            val stoneLabel = preHits.firstOrNull { norm(it.text).contains("endlesstower") && it.cyFrac in 0.18f..0.65f }
+            if (stoneLabel != null) {
+                tap(stoneLabel.cxFrac, (stoneLabel.cyFrac + 0.14f).coerceAtMost(0.75f))
+            } else {
+                tap(0.545f, 0.480f)
+            }
             delay(1500)
         }
 
@@ -864,7 +869,17 @@ class EndlessTowerRunner(
             }
             hud("🗼 beli 1 Tower Key (50k Zeny)...")
             if (!buyTowerKeyFromSundries()) return false
-            // Kembali tap Endless Stone -> Enter -> starting floor
+            // Kembali ke batu Endless Stone (cari via OCR label 'Endless Tower' karena kamera berputar pasca Sundries Store)
+            val postBuyHits = runOcrHits()
+            val stoneLabel = postBuyHits.firstOrNull { norm(it.text).contains("endlesstower") && it.cyFrac in 0.18f..0.65f }
+            if (stoneLabel != null) {
+                Log.d(TAG, "Tap batu Endless Stone pasca beli key di (${stoneLabel.cxFrac},${stoneLabel.cyFrac + 0.14f})")
+                tap(stoneLabel.cxFrac, (stoneLabel.cyFrac + 0.14f).coerceAtMost(0.75f))
+                delay(1600)
+            } else {
+                openCarnivalAndTapEndlessTower()
+                delay(3500)
+            }
             tap(NPC_BTN_X, NPC_ENTER_Y)
             delay(1200)
             tap(FLOOR_1_BTN_X, chosenFloorY)
@@ -895,9 +910,6 @@ class EndlessTowerRunner(
         delay(900)
         tap(STORE_CLOSE_X, STORE_CLOSE_Y)
         delay(900)
-        // Kembali tap batu Endless Stone di sebelah kanan (745, 345)
-        tap(0.582f, 0.479f)
-        delay(1600)
         return true
     }
 
