@@ -12,7 +12,7 @@ import com.roxgarden.ui.DebugOverlayManager
 import com.roxgarden.core.PerfStats
 import com.roxgarden.core.ScreenId
 import com.roxgarden.core.UiScreenGraph
-import com.roxgarden.OdinManager
+import com.roxgarden.daily.OdinManager
 
 /**
  * Ekstraksi dari GardenService: analisis status layar panen (OCR area gardening, pita tengah,

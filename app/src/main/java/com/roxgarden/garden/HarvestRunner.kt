@@ -17,7 +17,7 @@ import com.roxgarden.core.BotConfig
 import com.roxgarden.core.BotOrchestrator
 import com.roxgarden.core.PerfStats
 import com.roxgarden.core.UiScreenGraph
-import com.roxgarden.CarnivalScanner
+import com.roxgarden.daily.CarnivalScanner
 
 /**
  * Ekstraksi dari GardenService: siklus utama panen (`gardenLoop`), fast-path orb + audit async,

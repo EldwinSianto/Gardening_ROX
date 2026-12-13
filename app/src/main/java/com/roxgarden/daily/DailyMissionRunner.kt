@@ -1,4 +1,4 @@
-package com.roxgarden
+package com.roxgarden.daily
 
 import android.graphics.Bitmap
 import android.util.Log

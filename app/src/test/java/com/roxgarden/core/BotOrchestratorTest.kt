@@ -5,11 +5,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import com.roxgarden.CarnivalScanner
-import com.roxgarden.CarnivalSnapshot
-import com.roxgarden.CarnivalTaskId
-import com.roxgarden.CarnivalTaskStatus
-import com.roxgarden.HudTopLeftReading
+import com.roxgarden.daily.CarnivalScanner
+import com.roxgarden.daily.CarnivalSnapshot
+import com.roxgarden.daily.CarnivalTaskId
+import com.roxgarden.daily.CarnivalTaskStatus
+import com.roxgarden.daily.HudTopLeftReading
 
 class BotOrchestratorTest {
 

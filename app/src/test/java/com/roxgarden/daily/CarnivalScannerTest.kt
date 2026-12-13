@@ -1,4 +1,4 @@
-package com.roxgarden
+package com.roxgarden.daily
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

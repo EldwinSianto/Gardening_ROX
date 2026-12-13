@@ -2,10 +2,10 @@ package com.roxgarden.core
 
 import android.util.Log
 import kotlinx.coroutines.delay
-import com.roxgarden.CarnivalSnapshot
-import com.roxgarden.CarnivalTaskId
-import com.roxgarden.HudTopLeftReading
-import com.roxgarden.OdinManager
+import com.roxgarden.daily.CarnivalSnapshot
+import com.roxgarden.daily.CarnivalTaskId
+import com.roxgarden.daily.HudTopLeftReading
+import com.roxgarden.daily.OdinManager
 
 enum class BotPhase(val badge: String) {
     IDLE("IDLE"),

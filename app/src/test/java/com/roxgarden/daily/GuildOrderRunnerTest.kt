@@ -1,6 +1,6 @@
-package com.roxgarden
+package com.roxgarden.daily
 
-import com.roxgarden.GuildOrderRunner.OrderCard
+import com.roxgarden.daily.GuildOrderRunner.OrderCard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

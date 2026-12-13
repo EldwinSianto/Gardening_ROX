@@ -1,7 +1,7 @@
-package com.roxgarden
+package com.roxgarden.daily
 
-import com.roxgarden.DailyMissionRunner.Companion.NudgeDecision
-import com.roxgarden.DailyMissionRunner.Companion.TransportWait
+import com.roxgarden.daily.DailyMissionRunner.Companion.NudgeDecision
+import com.roxgarden.daily.DailyMissionRunner.Companion.TransportWait
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
