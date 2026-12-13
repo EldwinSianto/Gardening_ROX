@@ -1,4 +1,4 @@
-package com.roxgarden
+package com.roxgarden.io
 
 import com.roxgarden.ocr.OcrProcessor
 import org.junit.Assert.assertEquals

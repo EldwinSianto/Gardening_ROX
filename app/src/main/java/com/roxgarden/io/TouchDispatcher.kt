@@ -1,4 +1,4 @@
-package com.roxgarden
+package com.roxgarden.io
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
@@ -11,6 +11,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import com.roxgarden.TapTracker
 
 /**
  * Ekstraksi murni dari GardenService (baris 1250-1282 & 3372-3456):

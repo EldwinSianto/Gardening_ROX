@@ -41,6 +41,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Calendar
+import com.roxgarden.io.RootTouchInjector
+import com.roxgarden.io.ScreenCapturer
+import com.roxgarden.io.TouchDispatcher
 
 class GardenService : AccessibilityService() {
 
