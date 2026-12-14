@@ -368,6 +368,25 @@ class EndlessTowerRunner(
             }
         }
 
+        /** Cari koordinat tap NPC Louis (Mysterious Endless Merchant) di Lantai 21/41/61 lewat OCR. */
+        internal fun findMerchantNpcTapPoint(texts: List<OcrTextHit>): Pair<Float, Float>? {
+            val label = texts.firstOrNull {
+                it.cyFrac in 0.16f..0.62f &&
+                    (norm(it.text).contains("mysteriousend") || norm(it.text).contains("endlessmerch"))
+            } ?: return null
+            // Geser sedikit ke kanan bila label terpotong di kiri tombol Leave, lalu tap tubuh NPC di bawah label
+            return label.cxFrac.coerceIn(0.45f, 0.78f) to (label.cyFrac + 0.12f).coerceAtMost(0.75f)
+        }
+
+        /** Cari koordinat tombol harga '20' pada baris Angeling's Blessing di panel Store via OCR. */
+        internal fun findAngelingPriceTapY(texts: List<OcrTextHit>): Float? {
+            val row = texts.firstOrNull {
+                it.cxFrac in 0.60f..0.88f && it.cyFrac in 0.25f..0.95f &&
+                    (norm(it.text).contains("angeling") || norm(it.text).contains("hpregen"))
+            } ?: return null
+            return (row.cyFrac + 0.03f).coerceIn(0.30f, 0.92f)
+        }
+
         /** Cari koordinat tap NPC Sundries Store (Vienna Lindra) lewat label overhead OCR. */
         internal fun findSundriesNpcTapPoint(texts: List<OcrTextHit>): Pair<Float, Float>? {
             val label = texts.firstOrNull {
@@ -1120,13 +1139,54 @@ class EndlessTowerRunner(
 
     private suspend fun handleMerchantShopFloor(hudBlueCoins: Int?): Int {
         ensureAutoFightOff()
-        // Dari spawn Lantai 21, jalan maju-kanan agar NPC Louis (Mysterious Endless Merchant) tidak tertutup tombol Leave
+        // Dari spawn Lantai 21/41/61, jalan maju-kanan agar NPC Louis (Mysterious Endless Merchant) tidak tertutup tombol Leave
         swipe(JOY_CX, JOY_CY, JOY_CX + 0.055f, JOY_CY - 0.111f, 900L)
-        delay(800)
-        tap(MERCHANT_NPC_TAP_X, MERCHANT_NPC_TAP_Y)
-        delay(1500)
-        tap(NPC_BTN_X, NPC_MERCHANT_Y)
-        delay(1200)
+        delay(900)
+
+        var storeOpen = false
+        for (openTry in 1..2) {
+            if (!isRunning()) return 0
+            val roomHits = runOcrHits()
+            val npcPt = findMerchantNpcTapPoint(roomHits)
+            if (npcPt != null) {
+                Log.d(TAG, "Tap NPC Louis (Merchant) via OCR di (${npcPt.first},${npcPt.second}) (ke-$openTry/2)")
+                tap(npcPt.first, npcPt.second)
+            } else {
+                Log.d(TAG, "Label Louis tidak terbaca -> fallback tap ($MERCHANT_NPC_TAP_X,$MERCHANT_NPC_TAP_Y)")
+                tap(MERCHANT_NPC_TAP_X, MERCHANT_NPC_TAP_Y)
+            }
+            delay(1800)
+
+            val dialogHits = runOcrHits()
+            val merchantBtn = dialogHits.firstOrNull {
+                it.cxFrac >= 0.72f &&
+                    (norm(it.text).contains("mysterious") || norm(it.text).contains("merchant") || norm(it.text).contains("endless"))
+            }
+            if (merchantBtn != null) {
+                tap(merchantBtn.cxFrac, merchantBtn.cyFrac)
+            } else {
+                tap(NPC_BTN_X, NPC_MERCHANT_Y)
+            }
+            delay(1200)
+
+            val checkStore = runOcrHits()
+            if (checkStore.any {
+                    norm(it.text) == "store" || norm(it.text).contains("endlessatk") ||
+                        norm(it.text).contains("endlessmatk") || norm(it.text).contains("angeling")
+                }) {
+                storeOpen = true
+                break
+            }
+            Log.w(TAG, "Panel Store Mysterious Endless Merchant belum terbuka (ke-$openTry/2) -> coba langkah maju sedikit")
+            swipe(JOY_CX, JOY_CY, JOY_CX + 0.06f, JOY_CY - 0.06f, 600L)
+            delay(700)
+        }
+
+        if (!storeOpen) {
+            Log.w(TAG, "Gagal membuka Store Mysterious Endless Merchant")
+            hud("⚠ Toko ET gagal dibuka")
+            return 0
+        }
 
         val storeHits = runOcrHits()
         val coins = parseBlueCoins(storeHits, inStorePanel = true) ?: hudBlueCoins ?: 0
@@ -1138,13 +1198,16 @@ class EndlessTowerRunner(
             return 0
         }
 
-        // Scroll 2x ke paling bawah agar Angeling's Blessing selalu tampil di slot terbawah
+        // Scroll 2x ke paling bawah agar Angeling's Blessing tampil, lalu cari barisnya via OCR
         swipe(STORE_SCROLL_X, STORE_SCROLL_START_Y, STORE_SCROLL_X, STORE_SCROLL_END_Y, 500L)
         delay(500)
         swipe(STORE_SCROLL_X, STORE_SCROLL_START_Y, STORE_SCROLL_X, STORE_SCROLL_END_Y, 500L)
         delay(600)
 
-        tap(ANGELING_PRICE_X, ANGELING_PRICE_Y)
+        val bottomHits = runOcrHits()
+        val angelingY = findAngelingPriceTapY(bottomHits) ?: ANGELING_PRICE_Y
+        Log.d(TAG, "Tap tombol harga Angeling's Blessing di ($ANGELING_PRICE_X, $angelingY)")
+        tap(ANGELING_PRICE_X, angelingY)
         delay(800)
         repeat((stacks - 1).coerceAtLeast(0)) {
             tap(MODAL_PLUS_X, MODAL_PLUS_Y)

@@ -240,6 +240,18 @@ class EndlessTowerRunnerTest {
                 listOf(OcrTextHit("Byalan Island", 0.90f, 0.04f))
             )
         )
+        val merchantPt = EndlessTowerRunner.findMerchantNpcTapPoint(
+            listOf(OcrTextHit("Mysterious Endless Merchant", 0.65f, 0.34f))
+        )
+        assertNotNull(merchantPt)
+        assertEquals(0.65f, merchantPt!!.first, 0.001f)
+        assertEquals(0.46f, merchantPt.second, 0.001f)
+
+        val angelingY = EndlessTowerRunner.findAngelingPriceTapY(
+            listOf(OcrTextHit("Angeling's Blessing Remaining: 20", 0.74f, 0.82f))
+        )
+        assertNotNull(angelingY)
+        assertEquals(0.85f, angelingY!!, 0.001f)
     }
 
     @Test
