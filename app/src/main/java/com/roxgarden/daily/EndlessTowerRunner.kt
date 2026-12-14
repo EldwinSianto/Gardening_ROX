@@ -163,6 +163,10 @@ class EndlessTowerRunner(
         private const val FLOOR21_MAP_EAST_Y = 0.467f  // 336 / 720
         private const val BOSS_MAP_CENTER_X = 0.791f   // 1012 / 1280 (tengah arena Boss)
         private const val BOSS_MAP_CENTER_Y = 0.475f   // 342 / 720
+        private const val TOTEM_MAP_LEFT_X = 0.756f    // 968 / 1280 (ujung persimpangan kiri - Totem Greatest General)
+        private const val TOTEM_MAP_LEFT_Y = 0.493f    // 355 / 720
+        private const val TOTEM_MAP_CHEST_X = 0.691f   // 885 / 1280 (ruang peti sisi kiri pasca totem hancur)
+        private const val TOTEM_MAP_CHEST_Y = 0.493f   // 355 / 720
         private val BOSS_MAP_QUADRANTS = arrayOf(
             0.827f to 0.424f, // NE (1058, 305)
             0.827f to 0.525f, // SE (1058, 378)
@@ -627,6 +631,8 @@ class EndlessTowerRunner(
             var lastProgressMs = System.currentTimeMillis()
             var shopVisitedFloor = -1
             var bossEngagedFloor = -1
+            var totemReachedFloor = -1
+            var chestReachedFloor = -1
             var portalSearchIdx = 0
             var portalWaitStreak = 0
 
@@ -745,15 +751,27 @@ class EndlessTowerRunner(
                     }
 
                     EtRoomType.CHOICE_TOTEM -> {
-                        hud("🗼 F$floor: pilih & hancurkan totem")
-                        handleChoiceTotemFloor()
-                        delay(2000)
+                        hud("🗼 F$floor: ke totem persimpangan")
+                        if (totemReachedFloor != floor) {
+                            Log.d(TAG, "F$floor: Auto-walk Minimap ke Totem kiri ($TOTEM_MAP_LEFT_X,$TOTEM_MAP_LEFT_Y)")
+                            autoWalkOnRegionMap(TOTEM_MAP_LEFT_X, TOTEM_MAP_LEFT_Y, walkWaitMs = 2800L)
+                            totemReachedFloor = floor
+                        }
+                        handleChoiceTotemAttack()
+                        delay(1000)
                     }
 
                     EtRoomType.CHOICE_CHEST -> {
                         hud("🗼 F$floor: menuju peti harta")
-                        handleChoiceChestFloor()
-                        delay(1500)
+                        if (chestReachedFloor != floor) {
+                            Log.d(TAG, "F$floor: Auto-walk Minimap ke ruang peti kiri ($TOTEM_MAP_CHEST_X,$TOTEM_MAP_CHEST_Y)")
+                            autoWalkOnRegionMap(TOTEM_MAP_CHEST_X, TOTEM_MAP_CHEST_Y, walkWaitMs = 2400L)
+                            chestReachedFloor = floor
+                            handleChoiceChestAttack(allowJoystickFallback = false)
+                        } else {
+                            handleChoiceChestAttack(allowJoystickFallback = true)
+                        }
+                        delay(1000)
                     }
 
                     EtRoomType.BOSS_ACTIVE -> {
@@ -1275,33 +1293,30 @@ class EndlessTowerRunner(
         autoWalkOnRegionMap(FLOOR21_MAP_EAST_X, FLOOR21_MAP_EAST_Y, walkWaitMs = 500L)
     }
 
-    private suspend fun handleChoiceTotemFloor() {
-        // Jalan Utara ke T-junction lalu pukul totem sebelah kiri
-        swipe(JOY_CX, JOY_CY, JOY_CX, JOY_CY - 0.16f, 1500L)
-        delay(500)
-        swipe(JOY_CX, JOY_CY, JOY_CX - 0.07f, JOY_CY - 0.05f, 700L)
-        delay(400)
+    private suspend fun handleChoiceTotemAttack() {
         tap(TARGET_LOCK_X, TARGET_LOCK_Y)
-        repeat(6) {
+        repeat(8) {
             if (!isRunning()) return
             tap(ATTACK_BTN_X, ATTACK_BTN_Y)
-            delay(350)
+            delay(320)
         }
     }
 
-    private suspend fun handleChoiceChestFloor() {
-        val bmp = capture()
-        val move = bmp?.let { computeMinimapRedDotMove(it) }
-        bmp?.recycle()
-        if (move != null) {
-            swipe(move.startX, move.startY, move.endX, move.endY, move.durationMs)
-            delay(600)
+    private suspend fun handleChoiceChestAttack(allowJoystickFallback: Boolean) {
+        if (allowJoystickFallback) {
+            val bmp = capture()
+            val move = bmp?.let { computeMinimapRedDotMove(it) }
+            bmp?.recycle()
+            if (move != null) {
+                swipe(move.startX, move.startY, move.endX, move.endY, move.durationMs)
+                delay(500)
+            }
         }
         tap(TARGET_LOCK_X, TARGET_LOCK_Y)
-        repeat(4) {
+        repeat(5) {
             if (!isRunning()) return
             tap(ATTACK_BTN_X, ATTACK_BTN_Y)
-            delay(350)
+            delay(320)
         }
     }
 
