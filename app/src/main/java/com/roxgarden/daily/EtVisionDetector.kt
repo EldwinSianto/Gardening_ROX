@@ -11,9 +11,12 @@ import android.graphics.Paint
 import android.util.Log
 import java.io.File
 import java.nio.FloatBuffer
+import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 /** Kelas objek & segmentasi yang dilatih pada model `et_seg_v1.onnx` (YOLO11n-seg). */
 enum class EtVisionClass(val id: Int) {
@@ -56,6 +59,45 @@ internal data class LetterboxSpec(
     val padX: Float,
     val padY: Float
 )
+
+/**
+ * Hasil inferensi lengkap 1 frame YOLO11n-seg: daftar deteksi objek + prototipe mask `32×160×160`
+ * sehingga pemanggil bisa mengecek probabilitas mask (mis. `WALKABLE_FLOOR`) di titik mana pun
+ * tanpa perlu inferensi ulang.
+ */
+class EtVisionFrameResult internal constructor(
+    val detections: List<EtVisionDetection>,
+    internal val protos: Array<Array<FloatArray>>,
+    internal val srcW: Int,
+    internal val srcH: Int,
+    internal val spec: LetterboxSpec
+) {
+    /** Deteksi confidence tertinggi untuk kelas tertentu. */
+    fun best(cls: EtVisionClass, minConf: Float = 0.40f): EtVisionDetection? =
+        detections.firstOrNull { it.cls == cls && it.confidence >= minConf }
+
+    /**
+     * Cek apakah titik layar `(xFrac, yFrac)` termasuk area lantai yang bisa dilalui (`WALKABLE_FLOOR`).
+     * Jika tidak ada mask `WALKABLE_FLOOR` pada frame ini, kembalikan [defaultIfNoFloorMask].
+     */
+    fun isWalkableAt(
+        xFrac: Float,
+        yFrac: Float,
+        maskThreshold: Float = 0.50f,
+        defaultIfNoFloorMask: Boolean = true
+    ): Boolean {
+        val floor = best(EtVisionClass.WALKABLE_FLOOR, 0.35f) ?: return defaultIfNoFloorMask
+        if (protos.isEmpty() || floor.maskCoeffs.size != protos.size) return defaultIfNoFloorMask
+        // Cek cepat bounding box dulu agar titik jauh di luar area lantai langsung false
+        if (xFrac !in floor.leftFrac..floor.rightFrac || yFrac !in floor.topFrac..floor.bottomFrac) {
+            return false
+        }
+        return EtVisionDetector.maskProbabilityAt(floor, protos, srcW, srcH, spec, xFrac, yFrac) >= maskThreshold
+    }
+
+    /** Apakah model mendeteksi lantai yang bisa dilalui pada frame ini (false saat kamera tertutup tebing). */
+    fun hasWalkableFloor(minConf: Float = 0.35f): Boolean = best(EtVisionClass.WALKABLE_FLOOR, minConf) != null
+}
 
 /**
  * Inferensi **YOLO11n-seg ONNX** di CPU Android menggunakan ONNX Runtime yang sudah
@@ -242,13 +284,106 @@ class EtVisionDetector private constructor(
             }
             return (1.0 / (1.0 + exp(-sum.toDouble()))).toFloat()
         }
+
+        /**
+         * Pilih vektor arah satuan `(nx, ny)` yang menghindari tepi pagar/jurang/dinding
+         * berdasarkan mask `WALKABLE_FLOOR`.
+         *
+         * Jika arah lurus ke target sudah berada di atas lantai yang bisa dilalui, kembalikan arah lurus.
+         * Jika terhalang (mis. di tepi jembatan/air mancur), coba rotasi sudut `±25°, ±50°, ±75°`
+         * dan pilih arah walkable terdekat dengan target.
+         */
+        internal fun chooseWalkableDirection(
+            originX: Float,
+            originY: Float,
+            dirX: Float,
+            dirY: Float,
+            isWalkable: (Float, Float) -> Boolean
+        ): Pair<Float, Float> {
+            val len = hypot(dirX.toDouble(), dirY.toDouble()).toFloat()
+            if (len < 1e-4f) return 0f to 0f
+            val baseNx = dirX / len
+            val baseNy = dirY / len
+
+            val probeRadii = floatArrayOf(0.07f, 0.13f, 0.19f)
+            fun scoreHeading(nx: Float, ny: Float): Int {
+                var ok = 0
+                for (r in probeRadii) {
+                    val px = (originX + nx * r).coerceIn(0.02f, 0.98f)
+                    val py = (originY + ny * r).coerceIn(0.02f, 0.98f)
+                    if (isWalkable(px, py)) ok++
+                }
+                return ok
+            }
+
+            val straightScore = scoreHeading(baseNx, baseNy)
+            if (straightScore >= 2) return baseNx to baseNy
+
+            val offsetsDeg = floatArrayOf(25f, -25f, 50f, -50f, 75f, -75f)
+            var bestScore = straightScore
+            var bestDir = baseNx to baseNy
+            for (deg in offsetsDeg) {
+                val rad = Math.toRadians(deg.toDouble())
+                val c = cos(rad).toFloat()
+                val s = sin(rad).toFloat()
+                val rx = baseNx * c - baseNy * s
+                val ry = baseNx * s + baseNy * c
+                val sc = scoreHeading(rx, ry)
+                if (sc > bestScore) {
+                    bestScore = sc
+                    bestDir = rx to ry
+                    if (sc == probeRadii.size) break
+                }
+            }
+            return bestDir
+        }
+
+        /**
+         * Cari arah maju (`dy < 0`) yang paling aman di tengah koridor/jembatan berdasarkan mask `WALKABLE_FLOOR`.
+         * Mengembalikan vektor satuan `(nx, ny)` atau `null` jika tidak ada arah maju yang walkable.
+         */
+        internal fun computeForwardWalkableHeading(
+            originX: Float,
+            originY: Float,
+            isWalkable: (Float, Float) -> Boolean
+        ): Pair<Float, Float>? {
+            val candidateDegs = floatArrayOf(0f, -15f, 15f, -35f, 35f, -55f, 55f)
+            val probeRadii = floatArrayOf(0.06f, 0.12f, 0.18f, 0.24f)
+            var bestScore = 0
+            var bestDir: Pair<Float, Float>? = null
+            for (deg in candidateDegs) {
+                val rad = Math.toRadians(deg.toDouble())
+                // Sudut 0° = lurus ke atas layar (nx=0, ny=-1)
+                val nx = sin(rad).toFloat()
+                val ny = -cos(rad).toFloat()
+                var sc = 0
+                for (r in probeRadii) {
+                    val px = (originX + nx * r).coerceIn(0.02f, 0.98f)
+                    val py = (originY + ny * r).coerceIn(0.02f, 0.98f)
+                    if (isWalkable(px, py)) sc++ else break
+                }
+                if (sc > bestScore) {
+                    bestScore = sc
+                    bestDir = nx to ny
+                }
+            }
+            return if (bestScore >= 2) bestDir else null
+        }
     }
 
     /** Jalankan deteksi objek Endless Tower pada satu frame layar (mengembalikan deteksi terurut confidence). */
     fun detect(
         bitmap: Bitmap,
         confThreshold: Float = DEFAULT_CONF_THRESH
-    ): List<EtVisionDetection> {
+    ): List<EtVisionDetection> = detectFrame(bitmap, confThreshold).detections
+
+    /**
+     * Jalankan inferensi lengkap 1 frame YOLO11n-seg (deteksi + prototipe mask 160×160 untuk kueri `WALKABLE_FLOOR`).
+     */
+    fun detectFrame(
+        bitmap: Bitmap,
+        confThreshold: Float = DEFAULT_CONF_THRESH
+    ): EtVisionFrameResult {
         val srcW = bitmap.width.coerceAtLeast(1)
         val srcH = bitmap.height.coerceAtLeast(1)
         val spec = computeLetterbox(srcW, srcH, INPUT_SIZE)
@@ -281,10 +416,18 @@ class EtVisionDetector private constructor(
             result = session.run(mapOf(inputName to inputTensor))
             @Suppress("UNCHECKED_CAST")
             val rawOut = result[0].value as Array<Array<FloatArray>>
-            decodeYoloOutput(rawOut[0], srcW, srcH, spec, NUM_CLASSES, confThreshold, DEFAULT_IOU_THRESH)
+            val dets = decodeYoloOutput(rawOut[0], srcW, srcH, spec, NUM_CLASSES, confThreshold, DEFAULT_IOU_THRESH)
+            val protos: Array<Array<FloatArray>> = if (result.size() >= 2) {
+                @Suppress("UNCHECKED_CAST")
+                val rawProto = result[1].value as? Array<Array<Array<FloatArray>>>
+                rawProto?.firstOrNull() ?: emptyArray()
+            } else {
+                emptyArray()
+            }
+            EtVisionFrameResult(dets, protos, srcW, srcH, spec)
         } catch (t: Throwable) {
             Log.w(TAG, "Inferensi EtVision gagal: ${t.message}")
-            emptyList()
+            EtVisionFrameResult(emptyList(), emptyArray(), srcW, srcH, spec)
         } finally {
             try { result?.close() } catch (_: Throwable) {}
             try { inputTensor?.close() } catch (_: Throwable) {}

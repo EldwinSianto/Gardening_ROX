@@ -442,7 +442,7 @@ object UiScreenGraph {
             priority = 50,
             markers = listOf(
                 "trial illusion",
-                "endless tower",
+                // Jangan masukkan "endless tower" karena tampil permanen di banner minimap dalam ET & batu Byalan Island
                 "tavern minigame",
                 "coc mission",
                 "daily instance",

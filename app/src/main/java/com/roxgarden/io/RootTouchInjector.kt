@@ -107,8 +107,28 @@ class RootTouchInjector {
     private var probed = false
     @Volatile private var device: TouchDevice? = null
     private var trackIdSeq = 1000
+    @Volatile private var isHolding = false
 
     fun isReady(): Boolean = device != null
+
+    /** Lepaskan jari analog yang sedang ditahan sebelum tap/swipe/close agar tidak pernah stuck. */
+    private fun releaseHoldLocked() {
+        if (!isHolding) return
+        isHolding = false
+        val dev = device ?: return
+        val out = shellOut ?: return
+        val inp = shellIn ?: return
+        try {
+            val cmd = StringBuilder()
+            appendTouchUp(cmd, dev)
+            cmd.append("; echo OK\n")
+            out.write(cmd.toString())
+            out.flush()
+            readLineWithTimeout(inp, 1500L) { closeShellLocked() }
+        } catch (_: Throwable) {
+            closeShellLocked()
+        }
+    }
 
     private fun closeShellLocked() {
         // Matikan proses `su` DULUAN (destroyForcibly) agar pipe segera EOF dan thread
@@ -306,6 +326,7 @@ class RootTouchInjector {
 
     fun tap(lx: Float, ly: Float, logicalW: Float, logicalH: Float, rotation: Int): Boolean {
         synchronized(lock) {
+            releaseHoldLocked()
             val dev = ensureDeviceLocked() ?: return false
             if (!ensureShellLocked()) return false
             val out = shellOut ?: return false
@@ -348,6 +369,7 @@ class RootTouchInjector {
         rotation: Int
     ): Boolean {
         synchronized(lock) {
+            releaseHoldLocked()
             val dev = ensureDeviceLocked() ?: return false
             if (!ensureShellLocked()) return false
             val out = shellOut ?: return false
@@ -391,8 +413,83 @@ class RootTouchInjector {
         }
     }
 
+    /**
+     * Tekan jari tanpa dilepas (untuk analog joystick kontinu yang diarahkan live ke portal/target).
+     * Harus selalu diakhiri dengan [holdEnd] di blok `finally`.
+     */
+    fun holdStart(lx: Float, ly: Float, logicalW: Float, logicalH: Float, rotation: Int): Boolean {
+        synchronized(lock) {
+            releaseHoldLocked()
+            val dev = ensureDeviceLocked() ?: return false
+            if (!ensureShellLocked()) return false
+            val out = shellOut ?: return false
+            val inp = shellIn ?: return false
+
+            val (evX, evY) = toRawCoords(lx, ly, logicalW, logicalH, rotation, dev)
+            val trackId = nextTrackIdLocked()
+            val cmd = StringBuilder()
+            appendTouchDown(cmd, dev, evX, evY, trackId)
+            cmd.append("; echo OK\n")
+            return try {
+                out.write(cmd.toString())
+                out.flush()
+                val ok = readLineWithTimeout(inp, TAP_TIMEOUT_MS) { closeShellLocked() }?.trim() == "OK"
+                if (ok) {
+                    isHolding = true
+                } else {
+                    closeShellLocked()
+                }
+                ok
+            } catch (t: Throwable) {
+                Log.w(TAG, "root holdStart gagal: ${t.message}")
+                closeShellLocked()
+                false
+            }
+        }
+    }
+
+    /** Geser arah jari analog yang sedang ditahan (mulus & real-time tanpa mengangkat jari). */
+    fun holdMove(lx: Float, ly: Float, logicalW: Float, logicalH: Float, rotation: Int): Boolean {
+        synchronized(lock) {
+            if (!isHolding) return false
+            val dev = device ?: return false
+            val out = shellOut ?: return false
+            val inp = shellIn ?: return false
+
+            val (evX, evY) = toRawCoords(lx, ly, logicalW, logicalH, rotation, dev)
+            val cmd = StringBuilder()
+            appendTouchMove(cmd, dev, evX, evY)
+            cmd.append("; echo OK\n")
+            return try {
+                out.write(cmd.toString())
+                out.flush()
+                val ok = readLineWithTimeout(inp, TAP_TIMEOUT_MS) { closeShellLocked() }?.trim() == "OK"
+                if (!ok) {
+                    isHolding = false
+                    closeShellLocked()
+                }
+                ok
+            } catch (t: Throwable) {
+                Log.w(TAG, "root holdMove gagal: ${t.message}")
+                isHolding = false
+                closeShellLocked()
+                false
+            }
+        }
+    }
+
+    /** Lepaskan jari analog yang sedang ditahan. Aman dipanggil berulang kali. */
+    fun holdEnd(): Boolean {
+        synchronized(lock) {
+            if (!isHolding) return true
+            releaseHoldLocked()
+            return true
+        }
+    }
+
     fun close() {
         synchronized(lock) {
+            releaseHoldLocked()
             closeShellLocked()
             probed = false
             device = null

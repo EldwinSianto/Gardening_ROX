@@ -1,6 +1,8 @@
 package com.roxgarden.daily
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -69,5 +71,56 @@ class EtVisionDetectorTest {
         val probCorner = EtVisionDetector.maskProbabilityAt(det, protos, 1280, 720, spec, 0.05f, 0.05f)
         assertTrue(probCenter > 0.95f)
         assertEquals(0.5f, probCorner, 0.001f)
+    }
+
+    @Test
+    fun frameResult_isWalkableAt_respectsBoundingBoxAndMaskPrototypes() {
+        val spec = EtVisionDetector.computeLetterbox(1280, 720, 640)
+        val protos = Array(32) { Array(160) { FloatArray(160) } }
+        // Hanya area tengah-bawah prototipe yang positif (walkable)
+        for (py in 75..125) {
+            for (px in 50..110) {
+                protos[0][py][px] = 4.0f
+            }
+        }
+        val coeffs = FloatArray(32).apply { this[0] = 1.0f }
+        val floorDet = EtVisionDetection(EtVisionClass.WALKABLE_FLOOR, 0.95f, 0.25f, 0.40f, 0.75f, 0.95f, coeffs)
+        val frame = EtVisionFrameResult(listOf(floorDet), protos, 1280, 720, spec)
+
+        assertTrue(frame.hasWalkableFloor())
+        assertTrue(frame.isWalkableAt(0.50f, 0.65f))
+        assertFalse(frame.isWalkableAt(0.05f, 0.50f)) // di luar bbox lantai (jurang kiri)
+
+        // Frame tanpa walkable_floor -> hasWalkableFloor false, defaultIfNoFloorMask bekerja
+        val emptyFrame = EtVisionFrameResult(emptyList(), emptyArray(), 1280, 720, spec)
+        assertFalse(emptyFrame.hasWalkableFloor())
+        assertTrue(emptyFrame.isWalkableAt(0.50f, 0.50f, defaultIfNoFloorMask = true))
+        assertFalse(emptyFrame.isWalkableAt(0.50f, 0.50f, defaultIfNoFloorMask = false))
+    }
+
+    @Test
+    fun chooseWalkableDirection_steersAroundBlockedRailings() {
+        // Skenario: berjalan ke atas-kiri (dx=-0.10, dy=-0.15), tetapi area kiri x < 0.48 adalah jurang
+        val dir = EtVisionDetector.chooseWalkableDirection(
+            originX = 0.50f,
+            originY = 0.60f,
+            dirX = -0.10f,
+            dirY = -0.15f
+        ) { x, y -> x >= 0.48f && y >= 0.35f }
+
+        // Arah hasil koreksi harus berbelok ke kanan/atas (nx >= 0) agar tidak jatuh ke jurang kiri
+        assertTrue("Expected nx >= -0.05 to avoid left abyss, got ${dir.first}", dir.first >= -0.05f)
+        assertTrue("Expected ny < 0 (still progressing forward), got ${dir.second}", dir.second < 0f)
+    }
+
+    @Test
+    fun computeForwardWalkableHeading_centersDownNarrowBridge() {
+        // Jembatan sempit miring ke kanan-atas: hanya x in [0.50..0.72] yang walkable
+        val heading = EtVisionDetector.computeForwardWalkableHeading(0.50f, 0.62f) { x, y ->
+            x in 0.50f..0.72f && y >= 0.32f
+        }
+        assertNotNull(heading)
+        assertTrue("Expected heading to steer gently right into bridge center, got ${heading!!.first}", heading.first >= 0f)
+        assertTrue("Expected forward heading ny < 0, got ${heading.second}", heading.second < 0f)
     }
 }

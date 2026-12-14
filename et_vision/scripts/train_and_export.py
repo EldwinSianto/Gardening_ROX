@@ -19,12 +19,23 @@ import torch
 from ultralytics import YOLO
 
 
-def prepare_split(raw_dir: Path, dataset_dir: Path, val_ratio: float = 0.15, seed: int = 42) -> tuple[int, int]:
-    labeled_pairs = []
+def _classes_in_label(lbl_p: Path) -> set[int]:
+    classes: set[int] = set()
+    for line in lbl_p.read_text(encoding="utf-8").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 7:
+            classes.add(int(parts[0]))
+    return classes
+
+
+def prepare_split(raw_dir: Path, dataset_dir: Path, val_ratio: float = 0.18, seed: int = 42) -> tuple[int, int]:
+    """Split terstratifikasi agar setiap kelas (termasuk kelas langka) pasti muncul di train & val,
+    dan frame negatif (.txt kosong) tetap diikutkan untuk menekan false positive."""
+    labeled_pairs: list[tuple[Path, Path, set[int]]] = []
     for img_p in sorted(raw_dir.glob("*.png")):
         lbl_p = img_p.with_suffix(".txt")
-        if lbl_p.exists() and lbl_p.stat().st_size > 0:
-            labeled_pairs.append((img_p, lbl_p))
+        if lbl_p.exists():
+            labeled_pairs.append((img_p, lbl_p, _classes_in_label(lbl_p)))
 
     if len(labeled_pairs) < 10:
         raise RuntimeError(
@@ -33,10 +44,38 @@ def prepare_split(raw_dir: Path, dataset_dir: Path, val_ratio: float = 0.15, see
         )
 
     rng = random.Random(seed)
-    rng.shuffle(labeled_pairs)
-    val_n = max(2, int(round(len(labeled_pairs) * val_ratio)))
-    val_pairs = labeled_pairs[:val_n]
-    train_pairs = labeled_pairs[val_n:]
+    target_val = max(2, int(round(len(labeled_pairs) * val_ratio)))
+
+    # Kelompokkan indeks berdasarkan kelas, proses dari kelas paling langka terlebih dahulu
+    by_class: dict[int, list[int]] = {}
+    for idx, (_, _, cls_set) in enumerate(labeled_pairs):
+        for c in cls_set:
+            by_class.setdefault(c, []).append(idx)
+
+    train_idx: set[int] = set()
+    val_idx: set[int] = set()
+    for c, idxs in sorted(by_class.items(), key=lambda kv: len(kv[1])):
+        pool = list(idxs)
+        rng.shuffle(pool)
+        # Pastikan minimal 1 di train
+        if not any(i in train_idx for i in pool):
+            avail = [i for i in pool if i not in val_idx]
+            if avail:
+                train_idx.add(avail[0])
+        # Jika ada >= 2 gambar dengan kelas ini, pastikan minimal 1 di val (selama slot val cukup)
+        if len(pool) >= 2 and not any(i in val_idx for i in pool) and len(val_idx) < target_val:
+            avail = [i for i in pool if i not in train_idx]
+            if avail:
+                val_idx.add(avail[0])
+
+    remaining = [i for i in range(len(labeled_pairs)) if i not in train_idx and i not in val_idx]
+    rng.shuffle(remaining)
+    need_val = max(0, target_val - len(val_idx))
+    val_idx.update(remaining[:need_val])
+    train_idx.update(remaining[need_val:])
+
+    train_pairs = [(labeled_pairs[i][0], labeled_pairs[i][1]) for i in sorted(train_idx)]
+    val_pairs = [(labeled_pairs[i][0], labeled_pairs[i][1]) for i in sorted(val_idx)]
 
     for split in ("train", "val"):
         for sub in ("images", "labels"):
@@ -87,11 +126,25 @@ def main():
     n_train, n_val = prepare_split(raw_dir, dataset_dir)
     print(f"Split dataset siap: train={n_train}, val={n_val}")
 
+    # Tulis YAML runtime dengan path absolut agar tidak dipengaruhi Ultralytics global datasets_dir
+    runtime_yaml = dataset_dir / "dataset_runtime.yaml"
+    yaml_text = yaml_path.read_text(encoding="utf-8")
+    resolved_lines = []
+    for line in yaml_text.splitlines():
+        if line.strip().startswith("path:"):
+            resolved_lines.append(f"path: {dataset_dir.as_posix()}")
+        else:
+            resolved_lines.append(line)
+    runtime_yaml.write_text("\n".join(resolved_lines) + "\n", encoding="utf-8")
+
     device = 0 if torch.cuda.is_available() else "cpu"
     print(f"Training YOLO11n-seg pada device={device} (CUDA={torch.cuda.is_available()})...")
-    model = YOLO(args.base_model)
+    base_pt = Path(args.base_model)
+    if not base_pt.is_absolute():
+        base_pt = models_dir / base_pt
+    model = YOLO(str(base_pt))
     results = model.train(
-        data=str(yaml_path),
+        data=str(runtime_yaml),
         epochs=args.epochs,
         imgsz=args.imgsz,
         batch=args.batch,
@@ -99,13 +152,15 @@ def main():
         project=str(root / "runs"),
         name="et_seg",
         exist_ok=True,
-        patience=30,
+        patience=35,
+        close_mosaic=15,
         hsv_h=0.015,
-        hsv_s=0.5,
-        hsv_v=0.4,
+        hsv_s=0.45,
+        hsv_v=0.35,
         fliplr=0.5,
         mosaic=0.8,
-        workers=2,
+        cache="ram",
+        workers=0,
     )
 
     best_pt = Path(results.save_dir) / "weights" / "best.pt"

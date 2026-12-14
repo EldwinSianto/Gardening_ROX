@@ -162,4 +162,27 @@ class TouchDispatcher(
             lastA11yGestureMs = System.currentTimeMillis()
         }
     }
+
+    /** Analog joystick kontinu (khusus jalur root evdev): tekan di titik awal tanpa dilepas. */
+    fun performTouchDown(x: Float, y: Float): Boolean {
+        if (!hasRoot() || gameDisplayId() != 0) return false
+        val rx = toRealX(x); val ry = toRealY(y)
+        return synchronized(gestureLock) {
+            rootTouch.holdStart(rx, ry, realScreenWidth, realScreenHeight, gameDisplayRotation)
+        }
+    }
+
+    /** Geser arah jari analog yang sedang ditahan. */
+    fun performTouchMove(x: Float, y: Float): Boolean {
+        if (!hasRoot() || gameDisplayId() != 0) return false
+        val rx = toRealX(x); val ry = toRealY(y)
+        return synchronized(gestureLock) {
+            rootTouch.holdMove(rx, ry, realScreenWidth, realScreenHeight, gameDisplayRotation)
+        }
+    }
+
+    /** Lepaskan jari analog yang sedang ditahan. */
+    fun performTouchUp(): Boolean = synchronized(gestureLock) {
+        rootTouch.holdEnd()
+    }
 }

@@ -1,5 +1,6 @@
 package com.roxgarden.daily
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -285,5 +286,126 @@ class EndlessTowerRunnerTest {
             visited.add(q)
         }
         assertEquals(setOf("EN", "ES", "WS", "WN"), visited)
+    }
+
+    @Test
+    fun computeFloorAwareJoystickSwipe_deflectsAwayFromBlockedLeftWall() {
+        // Target di kiri-atas (0.35, 0.42), tapi area kiri x < 0.49 terhalang air mancur/pagar
+        val blocked = EndlessTowerRunner.computeFloorAwareJoystickSwipe(
+            targetXFrac = 0.35f,
+            targetYFrac = 0.42f,
+            tolerance = 0.05f
+        ) { x, y -> x >= 0.49f && y >= 0.35f }
+        assertNotNull(blocked)
+        // Seharusnya joystick tidak menarik tajam ke kiri (dibelokkan ke arah lantai aman)
+        assertTrue("Expected deflected endX >= startX - 0.01, got ${blocked!!.endX} vs ${blocked.startX}", blocked.endX >= blocked.startX - 0.01f)
+        assertTrue("Expected still moving forward (endY < startY)", blocked.endY < blocked.startY)
+    }
+
+    @Test
+    fun waitUntilReady_waitsForAsyncProviderBeforeReturning() = runBlocking {
+        var polls = 0
+        val ready = EndlessTowerRunner.waitUntilReady(maxWaitMs = 500L, pollMs = 10L) {
+            polls++
+            polls >= 3
+        }
+        assertTrue(ready)
+        assertEquals(3, polls)
+
+        val timedOut = EndlessTowerRunner.waitUntilReady(maxWaitMs = 35L, pollMs = 10L) { false }
+        assertFalse(timedOut)
+    }
+
+    @Test
+    fun classifyRoom_handlesTruncatedFloor24TotemAndChestOcr() {
+        val truncatedTotem = listOf(
+            OcrTextHit("Endless Tower", 0.90f, 0.03f),
+            OcrTextHit("Choose a", 0.71f, 0.34f),
+            OcrTextHit("Greatest G", 0.72f, 0.36f)
+        )
+        assertEquals(EtRoomType.CHOICE_TOTEM, EndlessTowerRunner.classifyRoom(truncatedTotem))
+
+        val noisyChest = listOf(
+            OcrTextHit("Endless Tower", 0.90f, 0.03f),
+            OcrTextHit("Openec", 0.71f, 0.34f),
+            OcrTextHit("0/1", 0.82f, 0.34f)
+        )
+        assertEquals(EtRoomType.CHOICE_CHEST, EndlessTowerRunner.classifyRoom(noisyChest))
+
+        val occludedChestCounterOnly = listOf(
+            OcrTextHit("Endless Tower", 0.90f, 0.03f),
+            OcrTextHit("0/@", 0.82f, 0.34f)
+        )
+        assertEquals(EtRoomType.CHOICE_CHEST, EndlessTowerRunner.classifyRoom(occludedChestCounterOnly))
+
+        // Floor 21 "Players ready 0/1" harus tetap REST_SHOP_FLOOR, bukan CHOICE_CHEST
+        val floor21Shop = listOf(
+            OcrTextHit("Endless Tower", 0.90f, 0.03f),
+            OcrTextHit("Players ready", 0.71f, 0.34f),
+            OcrTextHit("0/1", 0.82f, 0.34f)
+        )
+        assertEquals(EtRoomType.REST_SHOP_FLOOR, EndlessTowerRunner.classifyRoom(floor21Shop))
+    }
+
+    @Test
+    fun shouldEngageBossCenterFirst_requiresOneEngagePerBossFloor() {
+        assertTrue(EndlessTowerRunner.shouldEngageBossCenterFirst(floor = 25, bossEngagedFloor = -1))
+        assertTrue(EndlessTowerRunner.shouldEngageBossCenterFirst(floor = 25, bossEngagedFloor = 20))
+        assertFalse(EndlessTowerRunner.shouldEngageBossCenterFirst(floor = 25, bossEngagedFloor = 25))
+        assertFalse(EndlessTowerRunner.shouldEngageBossCenterFirst(floor = 0, bossEngagedFloor = -1))
+    }
+
+    @Test
+    fun selectBestPortal_ignoresUnderFeetMageAuraWhenRealColoredPortalVisible() {
+        val fakeAura = PortalPoint(0.500f, 0.598f, 100, "YOLO")
+        val realGreen = PortalPoint(0.350f, 0.530f, 120, "GREEN")
+
+        // False positive aura di bawah kaki (conf 0.55) harus kalah dari portal hijau asli di samping
+        val chosen = EndlessTowerRunner.selectBestPortal(fakeAura, 0.55f, realGreen)
+        assertEquals(realGreen, chosen)
+
+        // False positive aura di bawah kaki sendirian (conf 0.55 < 0.78) harus ditolak (null)
+        assertEquals(null, EndlessTowerRunner.selectBestPortal(fakeAura, 0.55f, null))
+
+        // Portal YOLO asli di samping layar (conf 0.75) tetap diterima
+        val realYolo = PortalPoint(0.280f, 0.510f, 100, "YOLO")
+        assertEquals(realYolo, EndlessTowerRunner.selectBestPortal(realYolo, 0.75f, null))
+    }
+
+    @Test
+    fun computeAnalogStickTarget_aimsContinuouslyAndReturnsNullAtCenter() {
+        // Sudah di pusat portal -> null (lepaskan jari analog)
+        assertEquals(null, EndlessTowerRunner.computeAnalogStickTarget(0.505f, 0.600f))
+
+        // Portal di kanan atas (0.80, 0.48) -> jari analog diarahkan ke kanan-atas dari JOY_CX/JOY_CY (0.168, 0.778)
+        val rightUp = EndlessTowerRunner.computeAnalogStickTarget(0.80f, 0.48f)
+        assertNotNull(rightUp)
+        assertTrue("Expected stick X > JOY_CX, got ${rightUp!!.first}", rightUp.first > 0.22f)
+        assertTrue("Expected stick Y < JOY_CY, got ${rightUp.second}", rightUp.second < 0.74f)
+
+        // Portal di kiri (0.20, 0.60) -> jari analog diarahkan ke kiri
+        val left = EndlessTowerRunner.computeAnalogStickTarget(0.20f, 0.60f)
+        assertNotNull(left)
+        assertTrue("Expected stick X < JOY_CX, got ${left!!.first}", left.first < 0.10f)
+    }
+
+    @Test
+    fun parseFloorNumber_handlesFuzzyFloor100AndRoomProgressReset() {
+        assertEquals(100, EndlessTowerRunner.parseFloorNumber(listOf(OcrTextHit("Floar 100", 0.96f, 0.04f))))
+        assertEquals(95, EndlessTowerRunner.parseFloorNumber(listOf(OcrTextHit("Floa 95", 0.96f, 0.04f))))
+        assertEquals(
+            100,
+            EndlessTowerRunner.parseFloorNumber(
+                listOf(
+                    OcrTextHit("Endless Tower", 0.90f, 0.03f),
+                    OcrTextHit("100", 0.96f, 0.05f)
+                )
+            )
+        )
+        assertTrue(EndlessTowerRunner.isRealRoomProgress(EtRoomType.NORMAL_MOB, EtRoomType.BOSS_ACTIVE))
+        assertTrue(EndlessTowerRunner.isRealRoomProgress(EtRoomType.BOSS_ACTIVE, EtRoomType.BOSS_PORTAL))
+        assertFalse(EndlessTowerRunner.isRealRoomProgress(EtRoomType.NORMAL_MOB, EtRoomType.NORMAL_MOB))
+        assertFalse(EndlessTowerRunner.isRealRoomProgress(EtRoomType.NORMAL_MOB, EtRoomType.UNKNOWN))
+        assertFalse(EndlessTowerRunner.isRealRoomProgress(EtRoomType.UNKNOWN, EtRoomType.NORMAL_MOB))
     }
 }

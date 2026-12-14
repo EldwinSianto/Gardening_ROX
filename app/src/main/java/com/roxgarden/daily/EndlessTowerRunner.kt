@@ -82,7 +82,10 @@ class EndlessTowerRunner(
     private val ensureAutoFightOn: suspend () -> Unit = {},
     private val ensureAutoFightOff: suspend () -> Unit = {},
     private val visionDetector: () -> EtVisionDetector? = { null },
-    private val isRunning: () -> Boolean = { true }
+    private val isRunning: () -> Boolean = { true },
+    private val touchDown: ((Float, Float) -> Boolean)? = null,
+    private val touchMove: ((Float, Float) -> Boolean)? = null,
+    private val touchUp: (() -> Boolean)? = null
 ) {
     companion object {
         private const val TAG = "EndlessTower"
@@ -156,23 +159,24 @@ class EndlessTowerRunner(
         // Minimap & Region Map (terukur langsung dari screenshot 1280x720)
         private const val MINIMAP_TAP_X = 0.922f       // 1180 / 1280
         private const val MINIMAP_TAP_Y = 0.181f       // 130 / 720
-        private const val MAP_CLOSE_X = 0.973f         // 1245 / 1280 (terverifikasi live tepat di pusat X pink)
-        private const val MAP_CLOSE_Y = 0.114f         // 82 / 720
+        private const val MAP_CLOSE_X = 0.970f         // 1242 / 1280 (terukur langsung di pusat X pink)
+        private const val MAP_CLOSE_Y = 0.115f         // 83 / 720
         private const val FLOOR21_MAP_MERCHANT_X = 0.777f // 995 / 1280 (depan meja Louis / ceruk Selatan)
         private const val FLOOR21_MAP_MERCHANT_Y = 0.505f // 364 / 720
-        private const val FLOOR21_MAP_EAST_X = 0.898f  // 1150 / 1280 (di dalam dinding Timur tepat di portal)
+        private const val FLOOR21_MAP_EAST_X = 0.928f  // 1188 / 1280 (masuk dalam lengkung pintu portal Timur Floor 21/41/61)
         private const val FLOOR21_MAP_EAST_Y = 0.467f  // 336 / 720
-        private const val BOSS_MAP_CENTER_X = 0.791f   // 1012 / 1280 (tengah arena Boss)
-        private const val BOSS_MAP_CENTER_Y = 0.475f   // 342 / 720
+        private const val BOSS_MAP_CENTER_X = 0.785f   // 1005 / 1280 (tengah arena Boss terukur dari f25_se.png)
+        private const val BOSS_MAP_CENTER_Y = 0.455f   // 328 / 720
         private const val TOTEM_MAP_JUNCTION_X = 0.785f // 1005 / 1280 (pusat persimpangan T sebelum barrier biru!)
         private const val TOTEM_MAP_JUNCTION_Y = 0.493f // 355 / 720
         private const val TOTEM_MAP_CHEST_X = 0.691f   // 885 / 1280 (ruang peti sisi kiri pasca totem hancur)
         private const val TOTEM_MAP_CHEST_Y = 0.493f   // 355 / 720
         private val BOSS_MAP_QUADRANTS = arrayOf(
-            0.827f to 0.424f, // NE (1058, 305)
-            0.827f to 0.525f, // SE (1058, 378)
-            0.755f to 0.525f, // SW (966, 378)
-            0.755f to 0.424f  // NW (966, 305)
+            0.785f to 0.455f, // Center (overview semua sisi arena, terbukti langsung lihat portal di 2.5D & 3D)
+            0.811f to 0.413f, // NE inner portal ring (1038, 297)
+            0.811f to 0.497f, // SE inner portal ring (1038, 358)
+            0.759f to 0.497f, // SW inner portal ring (972, 358)
+            0.759f to 0.413f  // NW inner portal ring (972, 297)
         )
 
         // Kaki karakter (titik acuan berdiri di atas portal berwarna)
@@ -184,7 +188,7 @@ class EndlessTowerRunner(
         const val ANGELING_MAX_STACK = 20
         private const val STUCK_TIMEOUT_MS = 180_000L
 
-        private val FLOOR_REGEX = Regex("""floor\s*(\d{1,3})""", RegexOption.IGNORE_CASE)
+        private val FLOOR_REGEX = Regex("""(?:fl[o0a]{1,2}r?|fi[o0]{2}r|foor)\s*(\d{1,3})""", RegexOption.IGNORE_CASE)
         private val PURE_INT_REGEX = Regex("""^\d{1,4}$""")
 
         // ---- Helper murni (internal agar mudah diuji unit test JVM) ----
@@ -201,14 +205,16 @@ class EndlessTowerRunner(
                     if (f != null && f in 1..200) return f
                 }
             }
-            // Fallback: kadang OCR memecah "Floor" (atau terbaca "Flo"/"Foor") dan "24" menjadi dua kotak di kanan-atas.
+            // Fallback: kadang OCR memecah "Floor" (atau terbaca "Flo"/"Floar"/"Floa"/"Foor") dan "100" menjadi dua kotak di kanan-atas.
             val hasFloorHeader = isEndlessTowerBannerVisible(texts) || texts.any {
                 it.cxFrac >= 0.85f && it.cyFrac <= 0.12f &&
-                    (norm(it.text).contains("floor") || norm(it.text).contains("flor") || norm(it.text).contains("foor"))
+                    (norm(it.text).contains("floor") || norm(it.text).contains("floar") ||
+                        norm(it.text).contains("floa") || norm(it.text).contains("flor") ||
+                        norm(it.text).contains("foor"))
             }
             if (hasFloorHeader) {
                 for (hit in texts) {
-                    if (hit.cxFrac < 0.93f || hit.cyFrac > 0.09f) continue
+                    if (hit.cxFrac < 0.91f || hit.cyFrac > 0.10f) continue
                     val trimmed = hit.text.trim()
                     if (PURE_INT_REGEX.matches(trimmed)) {
                         val f = trimmed.toIntOrNull()
@@ -217,6 +223,17 @@ class EndlessTowerRunner(
                 }
             }
             return null
+        }
+
+        /**
+         * Cek apakah perpindahan [prev] -> [next] menandakan progres nyata (mis. mob selesai masuk Boss,
+         * Boss mati masuk Portal, Portal masuk lantai baru) sehingga timer watchdog stuck harus di-reset
+         * meski OCR sempat gagal membaca nomor lantai orange kecil (`94..100`).
+         */
+        internal fun isRealRoomProgress(prev: EtRoomType, next: EtRoomType): Boolean {
+            if (prev == next) return false
+            if (prev == EtRoomType.UNKNOWN || next == EtRoomType.UNKNOWN) return false
+            return true
         }
 
         /** Cek apakah banner `"Endless Tower"` tampil di kanan-atas. */
@@ -306,10 +323,16 @@ class EndlessTowerRunner(
             if (objNorm.any { it.contains("exterminate") }) {
                 return EtRoomType.BOSS_ACTIVE
             }
-            if (objNorm.any { it.contains("chooseanddefeat") || it.contains("greatestgeneral") }) {
+            if (objNorm.any {
+                    it.contains("chooseanddefeat") || it.contains("greatestgeneral") ||
+                        it.contains("choosea") || it.contains("greatestg")
+                }) {
                 return EtRoomType.CHOICE_TOTEM
             }
-            if (objNorm.any { it.contains("opened") }) {
+            if (objNorm.any {
+                    it.contains("opened") || it.contains("openec") || it.contains("opene") ||
+                        it.contains("oened")
+                } || objHits.any { it.text.trim() == "0/1" || it.text.trim() == "0/@" }) {
                 return EtRoomType.CHOICE_CHEST
             }
             return EtRoomType.UNKNOWN
@@ -424,15 +447,18 @@ class EndlessTowerRunner(
          * Mengembalikan centroid klaster piksel portal terbesar dalam fraksi layar (0..1),
          * atau null bila tidak ada portal terlihat.
          */
-        internal fun findColoredPortalCenter(bmp: Bitmap): PortalPoint? {
+        internal fun findColoredPortalCenter(
+            bmp: Bitmap,
+            allowedColors: Set<String>? = null
+        ): PortalPoint? {
             val w = bmp.width
             val h = bmp.height
             if (w < 64 || h < 64) return null
 
-            val x0 = (w * 0.16f).toInt()
-            val x1 = (w * 0.84f).toInt()
+            val x0 = (w * 0.04f).toInt()
+            val x1 = (w * 0.92f).toInt()
             val y0 = (h * 0.24f).toInt()
-            val y1 = (h * 0.72f).toInt()
+            val y1 = (h * 0.88f).toInt()
             val step = max(2, w / 320)
 
             var blueSumX = 0L; var blueSumY = 0L; var blueCnt = 0
@@ -445,14 +471,19 @@ class EndlessTowerRunner(
             while (y < y1) {
                 var x = x0
                 while (x < x1) {
-                    // Lewati area kotak objective kanan-tengah, banner news, tubuh/aura karakter (mis. aura api Mage/Knight), dan bar HP/SP
+                    // Lewati area kotak objective kanan-tengah, minimap, banner news, tubuh/aura karakter, bar HP/SP, chat & skill wheel
                     val fx = x.toFloat() / w
                     val fy = y.toFloat() / h
                     val inObjectiveBox = fx >= 0.65f && fy <= 0.44f
+                    val inMinimapArea = fx >= 0.80f && fy <= 0.31f
                     val inNewsBanner = fy <= 0.28f
                     val inCharBodyAura = fx in 0.43f..0.57f && fy in 0.40f..0.585f
                     val inCharHpSpBar = fx in 0.44f..0.56f && fy in 0.61f..0.68f
-                    if (!inObjectiveBox && !inNewsBanner && !inCharBodyAura && !inCharHpSpBar) {
+                    val inChatBox = fx in 0.34f..0.66f && fy >= 0.74f
+                    val inSkillWheel = fx >= 0.72f && fy >= 0.56f
+                    val inBottomLeftBtn = fx <= 0.07f && fy >= 0.74f
+                    if (!inObjectiveBox && !inMinimapArea && !inNewsBanner && !inCharBodyAura &&
+                        !inCharHpSpBar && !inChatBox && !inSkillWheel && !inBottomLeftBtn) {
                         val px = bmp.getPixel(x, y)
                         val r = Color.red(px)
                         val g = Color.green(px)
@@ -463,8 +494,8 @@ class EndlessTowerRunner(
                         val v = hsv[2]
                         if (sat >= 0.58f && v >= 0.62f) {
                             when {
-                                // Biru-ungu bercahaya (portal biru)
-                                hue in 205f..255f && b >= 180 -> {
+                                // Biru-cyan / biru-ungu bercahaya (portal biru Boss & portal keluar lantai 21/41/61)
+                                hue in 192f..255f && b >= 190 && v >= 0.68f -> {
                                     blueSumX += x; blueSumY += y; blueCnt++
                                 }
                                 // Oranye bercahaya (portal oranye — ketat agar TIDAK kena peti harta emas kuning g>=170)
@@ -496,7 +527,7 @@ class EndlessTowerRunner(
                     if (greenCnt > 0) (greenSumY.toFloat() / greenCnt) / h else 0f, greenCnt, "GREEN"),
                 PortalPoint(if (redCnt > 0) (redSumX.toFloat() / redCnt) / w else 0f,
                     if (redCnt > 0) (redSumY.toFloat() / redCnt) / h else 0f, redCnt, "RED")
-            )
+            ).filter { allowedColors == null || it.colorTag in allowedColors }
             val best = candidates.maxByOrNull { it.pixelCount } ?: return null
             return if (best.pixelCount >= 18) best else null
         }
@@ -527,18 +558,33 @@ class EndlessTowerRunner(
             portalXFrac: Float,
             portalYFrac: Float,
             tolerance: Float = PORTAL_CENTER_TOLERANCE
+        ): JoystickMove? = computeFloorAwareJoystickSwipe(portalXFrac, portalYFrac, tolerance, isWalkable = null)
+
+        /**
+         * Hitung swipe joystick menuju target `(targetXFrac, targetYFrac)` dengan koreksi arah
+         * berbasis mask `WALKABLE_FLOOR` agar karakter tetap meluncur mulus di atas lantai/jembatan
+         * tanpa menabrak pagar, jurang, atau air mancur.
+         */
+        internal fun computeFloorAwareJoystickSwipe(
+            targetXFrac: Float,
+            targetYFrac: Float,
+            tolerance: Float = PORTAL_CENTER_TOLERANCE,
+            isWalkable: ((Float, Float) -> Boolean)? = null
         ): JoystickMove? {
-            val dx = portalXFrac - CHAR_FEET_X
-            val dy = portalYFrac - CHAR_FEET_Y
+            val dx = targetXFrac - CHAR_FEET_X
+            val dy = targetYFrac - CHAR_FEET_Y
             val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
             if (dist <= tolerance) return null
 
-            val nx = dx / dist
-            val ny = dy / dist
-            val fineScale = if (dist < 0.14f) 0.35f else 1.0f
+            val (nx, ny) = if (isWalkable != null) {
+                EtVisionDetector.chooseWalkableDirection(CHAR_FEET_X, CHAR_FEET_Y, dx, dy, isWalkable)
+            } else {
+                (dx / dist) to (dy / dist)
+            }
+            val fineScale = if (dist < 0.14f) 0.45f else 1.0f
             val radiusX = 0.085f * fineScale
             val radiusY = 0.145f * fineScale
-            val durationMs = (dist * 720f).toLong().coerceIn(45L, 1000L)
+            val durationMs = (dist * 980f).toLong().coerceIn(70L, 1200L)
             return JoystickMove(
                 startX = JOY_CX,
                 startY = JOY_CY,
@@ -546,6 +592,32 @@ class EndlessTowerRunner(
                 endY = (JOY_CY + ny * radiusY).coerceIn(0.55f, 0.96f),
                 durationMs = durationMs
             )
+        }
+
+        /**
+         * Hitung posisi jari pada cincin analog joystick `(endX, endY)` untuk mode tahan-kontinu
+         * (jari tidak diangkat sampai karakter tiba di target). Return `null` bila sudah masuk [stopDist].
+         */
+        internal fun computeAnalogStickTarget(
+            targetXFrac: Float,
+            targetYFrac: Float,
+            stopDist: Float = PORTAL_CENTER_TOLERANCE,
+            isWalkable: ((Float, Float) -> Boolean)? = null
+        ): Pair<Float, Float>? {
+            val dx = targetXFrac - CHAR_FEET_X
+            val dy = targetYFrac - CHAR_FEET_Y
+            val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (dist <= stopDist) return null
+
+            val (nx, ny) = if (isWalkable != null) {
+                EtVisionDetector.chooseWalkableDirection(CHAR_FEET_X, CHAR_FEET_Y, dx, dy, isWalkable)
+            } else {
+                (dx / dist) to (dy / dist)
+            }
+            val scale = if (dist < 0.12f) 0.60f else 1.0f
+            val endX = (JOY_CX + nx * 0.095f * scale).coerceIn(0.03f, 0.32f)
+            val endY = (JOY_CY + ny * 0.160f * scale).coerceIn(0.54f, 0.96f)
+            return endX to endY
         }
 
         /**
@@ -595,6 +667,63 @@ class EndlessTowerRunner(
                 durationMs = durationMs
             )
         }
+
+        /**
+         * Gabungkan hasil deteksi portal YOLO-seg dan detektor warna agar aura api / lingkaran kaki karakter
+         * di tengah layar `(0.50, 0.60)` tidak pernah membajak navigasi saat portal asli terlihat di samping.
+         */
+        internal fun selectBestPortal(
+            visionPortal: PortalPoint?,
+            visionConf: Float,
+            colorPortal: PortalPoint?
+        ): PortalPoint? {
+            if (visionPortal != null) {
+                val vDist = hypot(
+                    (visionPortal.xFrac - CHAR_FEET_X).toDouble(),
+                    (visionPortal.yFrac - CHAR_FEET_Y).toDouble()
+                ).toFloat()
+                val underFeet = vDist <= 0.085f
+                val colorOffCenter = colorPortal != null && hypot(
+                    (colorPortal.xFrac - CHAR_FEET_X).toDouble(),
+                    (colorPortal.yFrac - CHAR_FEET_Y).toDouble()
+                ).toFloat() > PORTAL_CENTER_TOLERANCE * 1.4f
+                // Jika YOLO hanya mendeteksi di bawah kaki karakter (rawan false positive aura api Mage)
+                // sementara portal warna asli masih terlihat di samping, ikuti portal warna asli!
+                if (underFeet && colorOffCenter && visionConf < 0.85f) {
+                    return colorPortal
+                }
+                val minReqConf = if (underFeet) 0.78f else 0.60f
+                if (visionConf >= minReqConf) return visionPortal
+            }
+            return colorPortal
+        }
+
+        /**
+         * Pada re-clear Boss Floor mingguan, label `Claimed` langsung tampil sejak masuk lantai
+         * walau Boss masih hidup di tengah arena (di luar jarak aggro). Pastikan tengah arena
+         * di-engage sekali per Boss Floor sebelum mencari portal.
+         */
+        internal fun shouldEngageBossCenterFirst(floor: Int, bossEngagedFloor: Int): Boolean =
+            floor > 0 && bossEngagedFloor != floor
+
+        /**
+         * Tunggu sampai penyedia (mis. `ocrProvider`) selesai inisialisasi async sebelum membaca HUD awal.
+         * Mencegah race condition saat tombol ET ditekan dari kondisi OFF dan `initOcr()` masih loading (~200-400ms).
+         */
+        internal suspend fun waitUntilReady(
+            maxWaitMs: Long = 8_000L,
+            pollMs: Long = 100L,
+            isRunning: () -> Boolean = { true },
+            isReady: () -> Boolean
+        ): Boolean {
+            var elapsed = 0L
+            while (elapsed < maxWaitMs && isRunning()) {
+                if (isReady()) return true
+                delay(pollMs)
+                elapsed += pollMs
+            }
+            return isReady()
+        }
     }
 
     /**
@@ -617,19 +746,36 @@ class EndlessTowerRunner(
         var deaths = 0
 
         try {
-            // 1. Cek apakah karakter SUDAH berada di dalam Endless Tower (mis. resume langsung dari Lantai 21!)
-            val initialState = readHudState()
+            // 0. Tunggu RapidOCR selesai init async sebelum cek HUD awal (hindari false inTower=false saat start dari OFF)
+            val ocrReady = waitUntilReady(maxWaitMs = 8_000L, pollMs = 100L, isRunning = isRunning) {
+                ocrProvider() != null
+            }
+            if (!ocrReady) {
+                Log.w(TAG, "RapidOCR belum siap setelah 8 detik -> batal start ET")
+                return EndlessTowerResult(0, 0, 0, 0, hitBlocker = true, stopReason = "ocr_not_ready")
+            }
+            val visionReady = visionDetector() != null
+            Log.d(TAG, "Detector siap: OCR=true, YOLO11-seg=$visionReady")
+
+            // 1. Cek apakah karakter SUDAH berada di dalam Endless Tower (mis. resume langsung dari Lantai 21/24!)
+            var initialState = readHudState()
+            if (!initialState.inTower && initialState.rawTexts.isEmpty() && isRunning()) {
+                delay(400)
+                initialState = readHudState()
+            }
             if (!initialState.inTower) {
+                Log.d(TAG, "Belum di dalam Endless Tower (texts=${initialState.rawTexts.size}) -> navigasi masuk")
                 val entered = navigateAndEnterTower(autoBuyKey)
                 if (!entered) {
                     return EndlessTowerResult(0, 0, 0, 0, hitBlocker = true, stopReason = "failed_enter_tower")
                 }
             } else {
-                Log.d(TAG, "Sudah berada di dalam Endless Tower (Floor ${initialState.floor})")
+                Log.d(TAG, "Sudah berada di dalam Endless Tower (Floor ${initialState.floor}, room=${initialState.roomType})")
             }
 
             // 2. Main State-Machine Loop di dalam Endless Tower
             var lastFloor = initialState.floor ?: 0
+            var lastRoomType = initialState.roomType
             var lastProgressMs = System.currentTimeMillis()
             var shopVisitedFloor = -1
             var bossEngagedFloor = -1
@@ -671,6 +817,24 @@ class EndlessTowerRunner(
                         portalSearchIdx = 0
                         portalWaitStreak = 0
                     }
+                }
+
+                // Progres nyata antar tipe ruangan (mis. NORMAL_MOB -> BOSS_ACTIVE -> BOSS_PORTAL -> NORMAL_MOB)
+                // wajib me-reset timer watchdog & state Boss baru walau OCR sempat gagal baca nomor lantai (mis. F94..F100)
+                if (isRealRoomProgress(lastRoomType, state.roomType)) {
+                    Log.d(TAG, "Transisi ruangan: $lastRoomType -> ${state.roomType} (F$floor) -> reset watchdog")
+                    lastProgressMs = System.currentTimeMillis()
+                    if (state.roomType == EtRoomType.BOSS_ACTIVE && lastRoomType != EtRoomType.BOSS_PORTAL) {
+                        bossEngagedFloor = -1
+                        portalSearchIdx = 0
+                        portalWaitStreak = 0
+                    } else if (state.roomType == EtRoomType.BOSS_PORTAL) {
+                        portalSearchIdx = 0
+                        portalWaitStreak = 0
+                    }
+                }
+                if (state.roomType != EtRoomType.UNKNOWN) {
+                    lastRoomType = state.roomType
                 }
 
                 // Cek targetFloor
@@ -754,12 +918,12 @@ class EndlessTowerRunner(
 
                     EtRoomType.CHOICE_TOTEM -> {
                         hud("🗼 F$floor: ke totem persimpangan")
-                        if (totemReachedFloor != floor) {
+                        val visibleTotemNow = detectBestVisionPoint(EtVisionClass.TOTEM, 0.40f)
+                        if (totemReachedFloor != floor && visibleTotemNow == null) {
                             Log.d(TAG, "F$floor: Auto-walk Minimap ke persimpangan T ($TOTEM_MAP_JUNCTION_X,$TOTEM_MAP_JUNCTION_Y)")
                             autoWalkOnRegionMap(TOTEM_MAP_JUNCTION_X, TOTEM_MAP_JUNCTION_Y, walkWaitMs = 3000L)
-                            // Geser singkat ke kiri mendekati totem kiri agar melee juga masuk jarak serang
-                            swipe(JOY_CX, JOY_CY, JOY_CX - 0.08f, JOY_CY, 550L)
-                            delay(400)
+                            totemReachedFloor = floor
+                        } else if (visibleTotemNow != null) {
                             totemReachedFloor = floor
                         }
                         handleChoiceTotemAttack()
@@ -796,29 +960,47 @@ class EndlessTowerRunner(
                     }
 
                     EtRoomType.BOSS_PORTAL -> {
-                        hud("🗼 F$floor: masuk portal lanjut...")
-                        ensureAutoFightOff()
-                        val centered = steerOntoVisiblePortalFast()
-                        if (centered) {
-                            portalWaitStreak++
-                            if (portalWaitStreak <= 2) {
-                                Log.d(TAG, "Tepat di pusat portal -> tunggu 5.5s (ke-$portalWaitStreak)")
-                                delay(5500)
-                            } else {
-                                // Sudah tunggu 2x tapi belum pindah -> pindah ke kuadran berikutnya via Minimap Auto-Walk
-                                portalWaitStreak = 0
-                                val (qx, qy) = BOSS_MAP_QUADRANTS[portalSearchIdx % BOSS_MAP_QUADRANTS.size]
-                                portalSearchIdx++
-                                Log.d(TAG, "Auto-walk Minimap ke kuadran Boss #$portalSearchIdx ($qx,$qy)")
-                                autoWalkOnRegionMap(qx, qy, walkWaitMs = 2200L)
-                            }
+                        if (shouldEngageBossCenterFirst(floor, bossEngagedFloor)) {
+                            hud("🗼 F$floor: cek/lawan Boss di tengah...")
+                            Log.d(TAG, "F$floor: Claimed tampil tapi Boss belum di-engage -> ke tengah & aktifkan Auto-Fight dulu")
+                            ensureAutoFightOn()
+                            autoWalkOnRegionMap(BOSS_MAP_CENTER_X, BOSS_MAP_CENTER_Y, walkWaitMs = 2200L)
+                            tap(TARGET_LOCK_X, TARGET_LOCK_Y)
+                            tap(ATTACK_BTN_X, ATTACK_BTN_Y)
+                            bossEngagedFloor = floor
+                            delay(3000)
                         } else {
-                            // Portal belum terlihat di layar -> jalan mulus ke kuadran berikutnya via Minimap Auto-Walk
-                            portalWaitStreak = 0
-                            val (qx, qy) = BOSS_MAP_QUADRANTS[portalSearchIdx % BOSS_MAP_QUADRANTS.size]
-                            portalSearchIdx++
-                            Log.d(TAG, "Portal belum terlihat -> Auto-walk Minimap kuadran #$portalSearchIdx ($qx,$qy)")
-                            autoWalkOnRegionMap(qx, qy, walkWaitMs = 2200L)
+                            hud("🗼 F$floor: cek lokasi portal & jalan...")
+                            ensureAutoFightOff()
+                            when (scan360AndSteerToPortal(blueOnly = false)) {
+                                PortalSteerResult.CENTERED -> {
+                                    portalWaitStreak++
+                                    if (portalWaitStreak <= 2) {
+                                        Log.d(TAG, "Tepat di pusat portal -> tunggu 5.5s (ke-$portalWaitStreak)")
+                                        delay(5500)
+                                    } else {
+                                        // Sudah tunggu 2x tapi belum pindah -> pindah ke kuadran berikutnya via Minimap Auto-Walk
+                                        portalWaitStreak = 0
+                                        val (qx, qy) = BOSS_MAP_QUADRANTS[portalSearchIdx % BOSS_MAP_QUADRANTS.size]
+                                        portalSearchIdx++
+                                        Log.d(TAG, "Auto-walk Minimap ke kuadran Boss #$portalSearchIdx ($qx,$qy)")
+                                        autoWalkOnRegionMap(qx, qy, walkWaitMs = 2200L)
+                                    }
+                                }
+                                PortalSteerResult.APPROACHING -> {
+                                    // Portal masih terlihat & karakter sedang mendekat — JANGAN tinggalkan via Region Map!
+                                    portalWaitStreak = 0
+                                    delay(250)
+                                }
+                                PortalSteerResult.NOT_VISIBLE -> {
+                                    // Setelah putar kamera 360° tetap belum terlihat (mis. mode 2.5D) -> geser via Minimap
+                                    portalWaitStreak = 0
+                                    val (qx, qy) = BOSS_MAP_QUADRANTS[portalSearchIdx % BOSS_MAP_QUADRANTS.size]
+                                    portalSearchIdx++
+                                    Log.d(TAG, "Portal belum terlihat pasca scan 360° -> Auto-walk Minimap kuadran #$portalSearchIdx ($qx,$qy)")
+                                    autoWalkOnRegionMap(qx, qy, walkWaitMs = 2200L)
+                                }
+                            }
                         }
                     }
 
@@ -844,6 +1026,7 @@ class EndlessTowerRunner(
                 }
             }
         } finally {
+            try { touchUp?.invoke() } catch (_: Throwable) {}
             try { closePanels() } catch (_: Throwable) {}
             Log.d(TAG, "=== END EndlessTowerRunner (highest=$highestFloor, angeling=$angelingBought, deaths=$deaths) ===")
         }
@@ -883,12 +1066,34 @@ class EndlessTowerRunner(
                 norm(it.text).contains("pleaseselectstartingfloor")
         }
         if (alreadyOnByalan && !alreadyAtStoneDialog) {
-            Log.d(TAG, "Sudah di Byalan Island -> cari label batu Endless Stone via OCR")
-            val stoneLabel = preHits.firstOrNull { norm(it.text).contains("endlesstower") && it.cyFrac in 0.18f..0.65f }
-            if (stoneLabel != null) {
-                tap(stoneLabel.cxFrac, (stoneLabel.cyFrac + 0.14f).coerceAtMost(0.75f))
+            // Prioritas 1: YOLO11n-seg (ENDLESS_STONE) + putar kamera bila tertutup tebing (!hasWalkableFloor)
+            var stonePt = detectBestVisionPoint(EtVisionClass.ENDLESS_STONE, 0.45f)
+            if (stonePt == null && visionDetector() != null) {
+                for (panTry in 0..2) {
+                    if (stonePt != null || !isRunning()) break
+                    val frame = detectVisionFrame()
+                    val occluded = frame != null && !frame.hasWalkableFloor()
+                    val labelNow = if (!occluded) {
+                        preHits.firstOrNull { norm(it.text).contains("endlesstower") && it.cyFrac in 0.18f..0.65f }
+                    } else null
+                    if (labelNow != null) break
+                    Log.d(TAG, "Byalan: Endless Stone belum terlihat (occluded=$occluded) -> putar kamera #${panTry + 1}")
+                    swipe(0.55f, 0.42f, 0.25f, 0.42f, 450L)
+                    delay(550)
+                    stonePt = detectBestVisionPoint(EtVisionClass.ENDLESS_STONE, 0.45f)
+                }
+            }
+            if (stonePt != null) {
+                Log.d(TAG, "Sudah di Byalan Island -> tap batu Endless Stone via YOLO-seg di (${stonePt.first},${stonePt.second})")
+                tap(stonePt.first, stonePt.second)
             } else {
-                tap(0.545f, 0.480f)
+                Log.d(TAG, "Sudah di Byalan Island -> cari label batu Endless Stone via OCR")
+                val stoneLabel = runOcrHits().firstOrNull { norm(it.text).contains("endlesstower") && it.cyFrac in 0.18f..0.65f }
+                if (stoneLabel != null) {
+                    tap(stoneLabel.cxFrac, (stoneLabel.cyFrac + 0.14f).coerceAtMost(0.75f))
+                } else {
+                    tap(0.545f, 0.480f)
+                }
             }
             delay(1500)
         }
@@ -1257,65 +1462,314 @@ class EndlessTowerRunner(
         tap(MINIMAP_TAP_X, MINIMAP_TAP_Y)
         delay(900)
         tap(targetXFrac, targetYFrac)
-        delay(900)
-        // Pastikan Region Map benar-benar tertutup (maks 2x tap X) sebelum melanjutkan OCR layar 3D
-        repeat(2) {
+        // Biarkan pathfinding berjalan dulu lalu tutup Region Map via closePanels() (PressBack terbukti 100% langsung menutup peta;
+        // tap X di ujung kanan x=1241 lewat RootTouch raw evdev sering meleset di tepi bezel).
+        delay(walkWaitMs.coerceAtLeast(1800L))
+        closePanels()
+        delay(450)
+        if (runOcrHits().any { norm(it.text).contains("mapinfo") }) {
             tap(MAP_CLOSE_X, MAP_CLOSE_Y)
             delay(650)
-            val checkHits = runOcrHits()
-            if (checkHits.none { norm(it.text).contains("mapinfo") }) {
-                delay(walkWaitMs)
-                return
-            }
         }
-        delay(walkWaitMs)
     }
 
-    private fun detectBestVisionPoint(cls: EtVisionClass, minConf: Float = 0.40f): Pair<Float, Float>? {
+    private fun detectVisionFrame(minConf: Float = 0.35f): EtVisionFrameResult? {
         val det = visionDetector() ?: return null
         val bmp = capture() ?: return null
         return try {
-            val hit = det.detect(bmp, minConf).firstOrNull { it.cls == cls } ?: return null
-            hit.cxFrac to hit.cyFrac
+            det.detectFrame(bmp, minConf)
         } finally {
             if (!bmp.isRecycled) bmp.recycle()
         }
     }
 
+    private fun detectBestVisionPoint(cls: EtVisionClass, minConf: Float = 0.40f): Pair<Float, Float>? {
+        val frame = detectVisionFrame(minConf) ?: return null
+        val hit = frame.best(cls, minConf) ?: return null
+        return hit.cxFrac to hit.cyFrac
+    }
+
     /**
-     * Loop cepat khusus piksel/YOLO-seg (TANPA OCR 2 detik di sela langkah) untuk meluncur mulus
-     * ke pusat portal berwarna yang sudah terlihat di layar.
-     * Prioritas deteksi: model `YOLO11n-seg` (`EtVisionClass.PORTAL`) bila sudah di-deploy,
-     * fallback ke `findColoredPortalCenter()` berbasis warna.
+     * Luncur mulus menuju objek target YOLO11n-seg (`TOTEM` / `CHEST_CLOSED` / dll.) dengan
+     * panduan mask `WALKABLE_FLOOR` agar tetap berada di jalur jalan/jembatan.
+     * Mengembalikan koordinat terakhir objek bila terlihat (atau `null` bila tidak terlihat).
      */
-    private suspend fun steerOntoVisiblePortalFast(): Boolean {
-        for (step in 1..5) {
-            if (!isRunning()) return false
-            val bmp = capture() ?: return false
-            val visionPortal = visionDetector()?.detect(bmp, 0.40f)
-                ?.firstOrNull { it.cls == EtVisionClass.PORTAL }
-                ?.let { PortalPoint(it.cxFrac, it.cyFrac, 100, "YOLO") }
-            val portal = visionPortal ?: findColoredPortalCenter(bmp)
-            bmp.recycle()
-            if (portal == null) return false
-            val move = computePortalJoystickSwipe(portal.xFrac, portal.yFrac)
-            if (move == null) {
-                Log.d(TAG, "Fast-center: tepat di pusat portal ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) pada langkah #$step")
-                return true
+    private suspend fun steerTowardVisionTarget(
+        cls: EtVisionClass,
+        minConf: Float = 0.40f,
+        maxSteps: Int = 3,
+        stopDist: Float = 0.14f
+    ): Pair<Float, Float>? {
+        if (visionDetector() == null) return null
+
+        // Jalur utama: tahan analog kontinu sambil arahkan live ke target hingga masuk jarak dekat
+        val downFn = touchDown
+        val moveFn = touchMove
+        val upFn = touchUp
+        if (downFn != null && moveFn != null && upFn != null) {
+            val firstFrame = detectVisionFrame(0.35f) ?: return null
+            val firstHit = firstFrame.best(cls, minConf) ?: return null
+            var lastSeen: Pair<Float, Float> = firstHit.cxFrac to firstHit.cyFrac
+            val firstWalk: ((Float, Float) -> Boolean)? = if (firstFrame.hasWalkableFloor()) {
+                { x, y -> firstFrame.isWalkableAt(x, y) }
+            } else null
+            val firstStick = computeAnalogStickTarget(firstHit.cxFrac, firstHit.cyFrac, stopDist, firstWalk)
+                ?: return lastSeen
+            if (downFn(JOY_CX, JOY_CY)) {
+                try {
+                    delay(35)
+                    moveFn(firstStick.first, firstStick.second)
+                    Log.d(TAG, "Analog HOLD $cls -> (${firstHit.cxFrac},${firstHit.cyFrac}) floorMask=${firstWalk != null}")
+                    val startMs = System.currentTimeMillis()
+                    var missed = 0
+                    while (isRunning() && System.currentTimeMillis() - startMs < 3500L) {
+                        delay(80)
+                        val fr = detectVisionFrame(0.35f) ?: break
+                        val hit = fr.best(cls, minConf)
+                        if (hit == null) {
+                            missed++
+                            if (missed >= 3) break
+                            continue
+                        }
+                        missed = 0
+                        lastSeen = hit.cxFrac to hit.cyFrac
+                        val walk: ((Float, Float) -> Boolean)? = if (fr.hasWalkableFloor()) {
+                            { x, y -> fr.isWalkableAt(x, y) }
+                        } else null
+                        val nextStick = computeAnalogStickTarget(hit.cxFrac, hit.cyFrac, stopDist, walk)
+                        if (nextStick == null) {
+                            Log.d(TAG, "Analog ARRIVED $cls (${hit.cxFrac},${hit.cyFrac}) dalam ${System.currentTimeMillis() - startMs}ms")
+                            return lastSeen
+                        }
+                        moveFn(nextStick.first, nextStick.second)
+                    }
+                    return lastSeen
+                } finally {
+                    upFn()
+                }
             }
-            Log.d(TAG, "Fast-center #$step -> ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) dur=${move.durationMs}ms")
+        }
+
+        // Fallback non-root: langkah swipe biasa
+        var lastSeen: Pair<Float, Float>? = null
+        for (step in 1..maxSteps) {
+            if (!isRunning()) return lastSeen
+            val frame = detectVisionFrame(0.35f) ?: return lastSeen
+            val target = frame.best(cls, minConf) ?: return lastSeen
+            lastSeen = target.cxFrac to target.cyFrac
+            val isWalkable: ((Float, Float) -> Boolean)? = if (frame.hasWalkableFloor()) {
+                { x, y -> frame.isWalkableAt(x, y) }
+            } else null
+            val move = computeFloorAwareJoystickSwipe(target.cxFrac, target.cyFrac, stopDist, isWalkable)
+            if (move == null) {
+                Log.d(TAG, "Vision steer $cls tiba di jarak dekat (${target.cxFrac},${target.cyFrac}) langkah #$step")
+                return lastSeen
+            }
+            Log.d(TAG, "Vision steer $cls #$step -> (${target.cxFrac},${target.cyFrac}) dur=${move.durationMs}ms floorMask=${isWalkable != null}")
             swipe(move.startX, move.startY, move.endX, move.endY, move.durationMs)
             delay(320)
         }
-        return false
+        return lastSeen
+    }
+
+    /**
+     * Langkahkan karakter maju mengikuti bagian tengah koridor/jembatan berdasarkan mask `WALKABLE_FLOOR`.
+     */
+    private suspend fun stepAlongWalkableFloor(durationMs: Long = 520L): Boolean {
+        val frame = detectVisionFrame(0.35f) ?: return false
+        if (!frame.hasWalkableFloor()) return false
+        val heading = EtVisionDetector.computeForwardWalkableHeading(CHAR_FEET_X, CHAR_FEET_Y) { x, y ->
+            frame.isWalkableAt(x, y)
+        } ?: return false
+        val endX = (JOY_CX + heading.first * 0.085f).coerceIn(0.03f, 0.32f)
+        val endY = (JOY_CY + heading.second * 0.145f).coerceIn(0.55f, 0.96f)
+        Log.d(TAG, "Walkable-floor lane step -> (${"%.2f".format(heading.first)},${"%.2f".format(heading.second)}) dur=${durationMs}ms")
+        swipe(JOY_CX, JOY_CY, endX, endY, durationMs)
+        delay(350)
+        return true
+    }
+
+    private enum class PortalSteerResult { CENTERED, APPROACHING, NOT_VISIBLE }
+
+    /**
+     * Cek lokasi portal di layar saat ini; jika belum terlihat di depan kamera, putar kamera 3D cepat
+     * (maks 2× ~120° = sapuan 360° penuh dalam ~1.5 detik) lalu langsung tahan analog menuju portalnya.
+     */
+    private suspend fun scan360AndSteerToPortal(blueOnly: Boolean = false): PortalSteerResult {
+        val direct = steerOntoVisiblePortalFast(blueOnly)
+        if (direct != PortalSteerResult.NOT_VISIBLE) return direct
+        for (pan in 1..2) {
+            if (!isRunning()) return PortalSteerResult.NOT_VISIBLE
+            Log.d(TAG, "Portal belum terlihat -> putar kamera 3D cek 360° (#$pan/2)")
+            swipe(0.68f, 0.34f, 0.24f, 0.34f, 320L)
+            delay(380)
+            val res = steerOntoVisiblePortalFast(blueOnly)
+            if (res != PortalSteerResult.NOT_VISIBLE) return res
+        }
+        return PortalSteerResult.NOT_VISIBLE
+    }
+
+    /**
+     * Loop cepat khusus piksel/YOLO-seg (TANPA OCR 2 detik di sela langkah) untuk meluncur mulus
+     * ke pusat portal berwarna yang sudah terlihat di layar sambil menghindari dinding/pagar
+     * memakai mask `WALKABLE_FLOOR`.
+     * Prioritas deteksi: model `YOLO11n-seg` (`EtVisionClass.PORTAL`) bila sudah di-deploy,
+     * fallback ke `findColoredPortalCenter()` berbasis warna.
+     *
+     * @param blueOnly `true` pada Rest Floor (Lantai 21/41/61) agar obor api oranye/merah di sebelah pintu
+     *   tidak pernah dikira portal oranye/merah.
+     */
+    private suspend fun steerOntoVisiblePortalFast(blueOnly: Boolean = false): PortalSteerResult {
+        val baseAllowed: Set<String>? = if (blueOnly) setOf("BLUE") else null
+        // Jalur utama (Root evdev): tekan & tahan analog kontinu sambil arahkan real-time ke portal
+        // sampai kaki karakter benar-benar masuk pusat portal (mulus 1 tarikan tanpa patah-patah!).
+        val downFn = touchDown
+        val moveFn = touchMove
+        val upFn = touchUp
+        if (downFn != null && moveFn != null && upFn != null) {
+            val firstBmp = capture() ?: return PortalSteerResult.NOT_VISIBLE
+            val firstFrame = visionDetector()?.detectFrame(firstBmp, 0.35f)
+            val firstVh = firstFrame?.best(EtVisionClass.PORTAL, 0.45f)
+            val firstVp = firstVh?.let { PortalPoint(it.cxFrac, it.cyFrac, 100, "YOLO") }
+            val firstPortal = selectBestPortal(
+                firstVp,
+                firstVh?.confidence ?: 0f,
+                findColoredPortalCenter(firstBmp, baseAllowed)
+            )
+            firstBmp.recycle()
+            if (firstPortal == null) return PortalSteerResult.NOT_VISIBLE
+
+            // Kunci warna portal yang sedang dituju agar aura api/obor warna lain tidak membajak tracking di tengah jalan!
+            val lockedColors: Set<String>? = when {
+                blueOnly -> setOf("BLUE")
+                firstPortal.colorTag != "YOLO" -> setOf(firstPortal.colorTag)
+                else -> null
+            }
+
+            val firstWalk: ((Float, Float) -> Boolean)? = if (firstFrame != null && firstFrame.hasWalkableFloor()) {
+                { x, y -> firstFrame.isWalkableAt(x, y) }
+            } else null
+            val firstStick = computeAnalogStickTarget(firstPortal.xFrac, firstPortal.yFrac, PORTAL_CENTER_TOLERANCE, firstWalk)
+            if (firstStick == null) {
+                Log.d(TAG, "Analog: sudah tepat di pusat portal ${firstPortal.colorTag} (${firstPortal.xFrac},${firstPortal.yFrac})")
+                return PortalSteerResult.CENTERED
+            }
+
+            if (downFn(JOY_CX, JOY_CY)) {
+                try {
+                    delay(35)
+                    moveFn(firstStick.first, firstStick.second)
+                    Log.d(
+                        TAG,
+                        "Analog HOLD -> ${firstPortal.colorTag} (${"%.3f".format(firstPortal.xFrac)},${"%.3f".format(firstPortal.yFrac)}) " +
+                            "stick=(${"%.3f".format(firstStick.first)},${"%.3f".format(firstStick.second)}) floorMask=${firstWalk != null}"
+                    )
+                    val startMs = System.currentTimeMillis()
+                    var missedFrames = 0
+                    var tick = 0
+                    while (isRunning() && System.currentTimeMillis() - startMs < 5000L) {
+                        tick++
+                        val b = capture() ?: break
+                        // Tracking ~10Hz memakai detektor warna super cepat (~6ms) terkunci pada warna portal target
+                        // agar karakter tidak kebablasan melewati portal atau terdistraksi obor/aura warna lain.
+                        val fastColor = findColoredPortalCenter(b, lockedColors)
+                        val cur: PortalPoint?
+                        val walkFn: ((Float, Float) -> Boolean)?
+                        if (fastColor != null) {
+                            cur = fastColor
+                            walkFn = null
+                        } else {
+                            val fr = visionDetector()?.detectFrame(b, 0.35f)
+                            val vh = fr?.best(EtVisionClass.PORTAL, 0.45f)
+                            val vp = vh?.let { PortalPoint(it.cxFrac, it.cyFrac, 100, "YOLO") }
+                            cur = selectBestPortal(vp, vh?.confidence ?: 0f, null)
+                            walkFn = if (fr != null && fr.hasWalkableFloor()) {
+                                { x, y -> fr.isWalkableAt(x, y) }
+                            } else null
+                        }
+                        b.recycle()
+                        if (cur == null) {
+                            missedFrames++
+                            if (missedFrames >= 3) {
+                                Log.d(TAG, "Analog STOP: portal hilang ($missedFrames frame) pada tick #$tick (${System.currentTimeMillis() - startMs}ms)")
+                                break
+                            }
+                            continue
+                        }
+                        missedFrames = 0
+                        val nextStick = computeAnalogStickTarget(cur.xFrac, cur.yFrac, PORTAL_CENTER_TOLERANCE + 0.01f, walkFn)
+                        if (nextStick == null) {
+                            val elapsed = System.currentTimeMillis() - startMs
+                            Log.d(TAG, "Analog CENTERED -> ${cur.colorTag} (${"%.3f".format(cur.xFrac)},${"%.3f".format(cur.yFrac)}) dalam ${elapsed}ms ($tick tick)!")
+                            return PortalSteerResult.CENTERED
+                        }
+                        moveFn(nextStick.first, nextStick.second)
+                        if (tick % 4 == 0) {
+                            Log.d(TAG, "Analog track #$tick -> ${cur.colorTag} (${"%.3f".format(cur.xFrac)},${"%.3f".format(cur.yFrac)})")
+                        }
+                    }
+                    return PortalSteerResult.APPROACHING
+                } finally {
+                    upFn()
+                }
+            }
+        }
+
+        // Fallback non-root: langkah swipe bertahap
+        var sawPortal = false
+        for (step in 1..12) {
+            if (!isRunning()) return PortalSteerResult.NOT_VISIBLE
+            val bmp = capture() ?: return if (sawPortal) PortalSteerResult.APPROACHING else PortalSteerResult.NOT_VISIBLE
+            val frame = visionDetector()?.detectFrame(bmp, 0.35f)
+            val visionHit = frame?.best(EtVisionClass.PORTAL, 0.45f)
+            val visionPortal = visionHit?.let { PortalPoint(it.cxFrac, it.cyFrac, 100, "YOLO") }
+            val colorPortal = findColoredPortalCenter(bmp, baseAllowed)
+            val portal = selectBestPortal(visionPortal, visionHit?.confidence ?: 0f, colorPortal)
+            bmp.recycle()
+            if (portal == null) return if (sawPortal) PortalSteerResult.APPROACHING else PortalSteerResult.NOT_VISIBLE
+            sawPortal = true
+            val isWalkable: ((Float, Float) -> Boolean)? = if (frame != null && frame.hasWalkableFloor()) {
+                { x, y -> frame.isWalkableAt(x, y) }
+            } else null
+            val move = computeFloorAwareJoystickSwipe(portal.xFrac, portal.yFrac, PORTAL_CENTER_TOLERANCE, isWalkable)
+            if (move == null) {
+                Log.d(TAG, "Fast-center: tepat di pusat portal ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) pada langkah #$step")
+                return PortalSteerResult.CENTERED
+            }
+            Log.d(TAG, "Fast-center #$step -> ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) dur=${move.durationMs}ms floorMask=${isWalkable != null}")
+            swipe(move.startX, move.startY, move.endX, move.endY, move.durationMs)
+            delay(280)
+        }
+        return if (sawPortal) PortalSteerResult.APPROACHING else PortalSteerResult.NOT_VISIBLE
     }
 
     private suspend fun walkToFloor21ExitPortal() {
-        // Gunakan Minimap Auto-Walk ke ujung Timur aula (tidak terpengaruh rotasi kamera!)
-        autoWalkOnRegionMap(FLOOR21_MAP_EAST_X, FLOOR21_MAP_EAST_Y, walkWaitMs = 500L)
+        // Rest Floor (Lantai 21/41/61/81) hanya punya portal keluar BIRU di ujung Timur —
+        // pakai blueOnly=true agar obor oranye di samping pintu tidak pernah dikira portal oranye!
+        autoWalkOnRegionMap(FLOOR21_MAP_EAST_X, FLOOR21_MAP_EAST_Y, walkWaitMs = 2600L)
+        when (steerOntoVisiblePortalFast(blueOnly = true)) {
+            PortalSteerResult.CENTERED -> Log.d(TAG, "Rest Floor: tepat di portal keluar biru -> tunggu transisi lantai")
+            PortalSteerResult.APPROACHING -> Unit
+            PortalSteerResult.NOT_VISIBLE -> {
+                // Jika sudah tepat di ambang pintu tapi portal biru terhalang tubuh/brazier, dorong lembut ke arah pintu
+                stepAlongWalkableFloor(500L)
+            }
+        }
     }
 
     private suspend fun handleChoiceTotemAttack() {
+        val totemPt = steerTowardVisionTarget(EtVisionClass.TOTEM, minConf = 0.40f, maxSteps = 3, stopDist = 0.15f)
+        if (totemPt != null) {
+            Log.d(TAG, "Totem terdeteksi YOLO-seg di (${totemPt.first},${totemPt.second}) -> tap & serang")
+            tap(totemPt.first, totemPt.second)
+            delay(250)
+        } else {
+            // Fallback bila kamera belum menghadap totem: geser singkat mengikuti lantai aman
+            if (!stepAlongWalkableFloor(480L)) {
+                swipe(JOY_CX, JOY_CY, JOY_CX - 0.08f, JOY_CY, 500L)
+                delay(350)
+            }
+        }
         tap(TARGET_LOCK_X, TARGET_LOCK_Y)
         repeat(8) {
             if (!isRunning()) return
@@ -1325,13 +1779,20 @@ class EndlessTowerRunner(
     }
 
     private suspend fun handleChoiceChestAttack(allowJoystickFallback: Boolean) {
-        if (allowJoystickFallback) {
+        val chestPt = steerTowardVisionTarget(EtVisionClass.CHEST_CLOSED, minConf = 0.45f, maxSteps = 4, stopDist = 0.13f)
+        if (chestPt != null) {
+            Log.d(TAG, "Peti tertutup terdeteksi YOLO-seg di (${chestPt.first},${chestPt.second}) -> tap & buka")
+            tap(chestPt.first, chestPt.second)
+            delay(350)
+        } else if (allowJoystickFallback) {
             val bmp = capture()
             val move = bmp?.let { computeMinimapRedDotMove(it) }
             bmp?.recycle()
             if (move != null) {
                 swipe(move.startX, move.startY, move.endX, move.endY, move.durationMs)
                 delay(500)
+            } else {
+                stepAlongWalkableFloor(520L)
             }
         }
         tap(TARGET_LOCK_X, TARGET_LOCK_Y)

@@ -466,6 +466,13 @@ class GardenService : AccessibilityService() {
             swipe = { x1, y1, x2, y2, dur ->
                 performSwipe(x1 * screenWidth, y1 * screenHeight, x2 * screenWidth, y2 * screenHeight, dur)
             },
+            touchDown = { xFrac, yFrac ->
+                touchDispatcher.performTouchDown(xFrac * screenWidth, yFrac * screenHeight)
+            },
+            touchMove = { xFrac, yFrac ->
+                touchDispatcher.performTouchMove(xFrac * screenWidth, yFrac * screenHeight)
+            },
+            touchUp = { touchDispatcher.performTouchUp() },
             ocrProvider = { ocrProcessor },
             hud = { text -> hud(text) },
             closePanels = { cityNavigator.closePanels() },

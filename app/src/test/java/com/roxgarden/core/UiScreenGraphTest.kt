@@ -283,4 +283,17 @@ class UiScreenGraphTest {
         assertTrue(UiScreenGraph.isStuckPanel(board))
         assertEquals(ScreenId.HUD_MAIN, UiScreenGraph.shortestExitPath(ScreenId.MISSION_BOARD).last().to)
     }
+
+    @Test
+    fun endlessTowerHudBannerIsNotMisclassifiedAsCarnival() {
+        val insideTowerHud = "11:55 18ms hp 3282600/3282600 sp 989492/989492 lv.145 " +
+            "quest party endless tower floor 24 choose and defeat a greatest general. 70 leave backpack auto"
+        assertEquals(ScreenId.HUD_MAIN, UiScreenGraph.identify(insideTowerHud).screen)
+        assertFalse(UiScreenGraph.isStuckPanel(insideTowerHud))
+
+        val byalanStoneHud = "11:55 18ms hp 28123682/28123682 sp 8690/8690 byalan island ch 1 " +
+            "quest party endless tower sundries store sea teleport backpack auto"
+        assertEquals(ScreenId.HUD_MAIN, UiScreenGraph.identify(byalanStoneHud).screen)
+        assertFalse(UiScreenGraph.isStuckPanel(byalanStoneHud))
+    }
 }
