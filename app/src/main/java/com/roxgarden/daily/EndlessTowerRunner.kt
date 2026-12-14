@@ -152,13 +152,23 @@ class EndlessTowerRunner(
         private const val STORE_CLOSE_X = 0.948f       // 1214 / 1280
         private const val STORE_CLOSE_Y = 0.089f       // 64 / 720
 
-        // Minimap & Region Map
+        // Minimap & Region Map (terukur langsung dari screenshot 1280x720)
         private const val MINIMAP_TAP_X = 0.922f       // 1180 / 1280
         private const val MINIMAP_TAP_Y = 0.181f       // 130 / 720
         private const val MAP_CLOSE_X = 0.969f         // 1240 / 1280
         private const val MAP_CLOSE_Y = 0.118f         // 85 / 720
+        private const val FLOOR21_MAP_MERCHANT_X = 0.780f // 998 / 1280 (depan meja Louis / ceruk Selatan)
+        private const val FLOOR21_MAP_MERCHANT_Y = 0.500f // 360 / 720
         private const val FLOOR21_MAP_EAST_X = 0.920f  // 1178 / 1280 (terverifikasi live pas di portal Timur)
         private const val FLOOR21_MAP_EAST_Y = 0.444f  // 320 / 720
+        private const val BOSS_MAP_CENTER_X = 0.791f   // 1012 / 1280 (tengah arena Boss)
+        private const val BOSS_MAP_CENTER_Y = 0.475f   // 342 / 720
+        private val BOSS_MAP_QUADRANTS = arrayOf(
+            0.827f to 0.424f, // NE (1058, 305)
+            0.827f to 0.525f, // SE (1058, 378)
+            0.755f to 0.525f, // SW (966, 378)
+            0.755f to 0.424f  // NW (966, 305)
+        )
 
         // Kaki karakter (titik acuan berdiri di atas portal berwarna)
         private const val CHAR_FEET_X = 0.500f         // 640 / 1280
@@ -750,47 +760,42 @@ class EndlessTowerRunner(
                         hud("🗼 F$floor: lawan Boss MVP")
                         if (bossEngagedFloor != floor) {
                             ensureAutoFightOn()
-                            // Jalan Utara ~1.8 detik agar masuk jarak aggro Boss
-                            swipe(JOY_CX, JOY_CY, JOY_CX, JOY_CY - 0.16f, 1800L)
-                            delay(600)
+                            // Jalan mulus ke tengah arena Boss via Minimap Auto-Walk (tanpa patah-patah)
+                            autoWalkOnRegionMap(BOSS_MAP_CENTER_X, BOSS_MAP_CENTER_Y, walkWaitMs = 2000L)
                             tap(TARGET_LOCK_X, TARGET_LOCK_Y)
                             tap(ATTACK_BTN_X, ATTACK_BTN_Y)
                             bossEngagedFloor = floor
                         } else {
-                            // Nudge kecil jika boss belum ter-aggro
-                            swipe(JOY_CX, JOY_CY, JOY_CX, JOY_CY - 0.14f, 500L)
                             tap(TARGET_LOCK_X, TARGET_LOCK_Y)
                             tap(ATTACK_BTN_X, ATTACK_BTN_Y)
                         }
-                        delay(3000)
+                        delay(2500)
                     }
 
                     EtRoomType.BOSS_PORTAL -> {
                         hud("🗼 F$floor: masuk portal lanjut...")
                         ensureAutoFightOff()
-                        val bmp = capture()
-                        val portal = bmp?.let { findColoredPortalCenter(it) }
-                        bmp?.recycle()
-                        if (portal != null && portalWaitStreak < 2) {
-                            val move = computePortalJoystickSwipe(portal.xFrac, portal.yFrac)
-                            if (move == null) {
-                                portalWaitStreak++
-                                Log.d(TAG, "Tepat di pusat portal ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) -> tunggu 5.5s (ke-$portalWaitStreak)")
+                        val centered = steerOntoVisiblePortalFast()
+                        if (centered) {
+                            portalWaitStreak++
+                            if (portalWaitStreak <= 2) {
+                                Log.d(TAG, "Tepat di pusat portal -> tunggu 5.5s (ke-$portalWaitStreak)")
                                 delay(5500)
                             } else {
+                                // Sudah tunggu 2x tapi belum pindah -> pindah ke kuadran berikutnya via Minimap Auto-Walk
                                 portalWaitStreak = 0
-                                Log.d(TAG, "Geser ke portal ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) dur=${move.durationMs}ms")
-                                swipe(move.startX, move.startY, move.endX, move.endY, move.durationMs)
-                                delay(900)
+                                val (qx, qy) = BOSS_MAP_QUADRANTS[portalSearchIdx % BOSS_MAP_QUADRANTS.size]
+                                portalSearchIdx++
+                                Log.d(TAG, "Auto-walk Minimap ke kuadran Boss #$portalSearchIdx ($qx,$qy)")
+                                autoWalkOnRegionMap(qx, qy, walkWaitMs = 2200L)
                             }
                         } else {
-                            // Patroli perimeter 4 kuadran arena (NE -> SE -> SW -> NW -> NE)
+                            // Portal belum terlihat di layar -> jalan mulus ke kuadran berikutnya via Minimap Auto-Walk
                             portalWaitStreak = 0
-                            val (qx, qy, dur) = portalPatrolStep(portalSearchIdx)
+                            val (qx, qy) = BOSS_MAP_QUADRANTS[portalSearchIdx % BOSS_MAP_QUADRANTS.size]
                             portalSearchIdx++
-                            Log.d(TAG, "Cari portal patrol #$portalSearchIdx (dx=$qx, dy=$qy, dur=${dur}ms)")
-                            swipe(JOY_CX, JOY_CY, JOY_CX + qx, JOY_CY + qy, dur)
-                            delay(1000)
+                            Log.d(TAG, "Portal belum terlihat -> Auto-walk Minimap kuadran #$portalSearchIdx ($qx,$qy)")
+                            autoWalkOnRegionMap(qx, qy, walkWaitMs = 2200L)
                         }
                     }
 
@@ -1139,9 +1144,9 @@ class EndlessTowerRunner(
 
     private suspend fun handleMerchantShopFloor(hudBlueCoins: Int?): Int {
         ensureAutoFightOff()
-        // Dari spawn Lantai 21/41/61, jalan maju-kanan agar NPC Louis (Mysterious Endless Merchant) tidak tertutup tombol Leave
-        swipe(JOY_CX, JOY_CY, JOY_CX + 0.055f, JOY_CY - 0.111f, 900L)
-        delay(900)
+        // Gunakan Minimap Auto-Walk langsung ke depan meja Louis (ceruk Selatan) — mulus & kebal beda kecepatan/mount!
+        Log.d(TAG, "Auto-walk Minimap ke NPC Louis ($FLOOR21_MAP_MERCHANT_X,$FLOOR21_MAP_MERCHANT_Y)")
+        autoWalkOnRegionMap(FLOOR21_MAP_MERCHANT_X, FLOOR21_MAP_MERCHANT_Y, walkWaitMs = 2800L)
 
         var storeOpen = false
         for (openTry in 1..2) {
@@ -1221,13 +1226,46 @@ class EndlessTowerRunner(
         return stacks
     }
 
+    /**
+     * Gerakkan karakter secara mulus & kontinu menggunakan Minimap Auto-Walk bawaan game
+     * (tidak patah-patah seperti langkah joystick per frame).
+     */
+    private suspend fun autoWalkOnRegionMap(targetXFrac: Float, targetYFrac: Float, walkWaitMs: Long = 2000L) {
+        tap(MINIMAP_TAP_X, MINIMAP_TAP_Y)
+        delay(650)
+        tap(targetXFrac, targetYFrac)
+        delay(400)
+        tap(MAP_CLOSE_X, MAP_CLOSE_Y)
+        delay(walkWaitMs)
+    }
+
+    /**
+     * Loop cepat khusus piksel (TANPA OCR 2 detik di sela langkah) untuk meluncur mulus
+     * ke pusat portal berwarna yang sudah terlihat di layar.
+     * Return true bila karakter sudah berdiri tepat di pusat portal, false bila portal tidak terlihat.
+     */
+    private suspend fun steerOntoVisiblePortalFast(): Boolean {
+        for (step in 1..5) {
+            if (!isRunning()) return false
+            val bmp = capture() ?: return false
+            val portal = findColoredPortalCenter(bmp)
+            bmp.recycle()
+            if (portal == null) return false
+            val move = computePortalJoystickSwipe(portal.xFrac, portal.yFrac)
+            if (move == null) {
+                Log.d(TAG, "Fast-center: tepat di pusat portal ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) pada langkah #$step")
+                return true
+            }
+            Log.d(TAG, "Fast-center #$step -> ${portal.colorTag} (${portal.xFrac},${portal.yFrac}) dur=${move.durationMs}ms")
+            swipe(move.startX, move.startY, move.endX, move.endY, move.durationMs)
+            delay(320)
+        }
+        return false
+    }
+
     private suspend fun walkToFloor21ExitPortal() {
         // Gunakan Minimap Auto-Walk ke ujung Timur aula (tidak terpengaruh rotasi kamera!)
-        tap(MINIMAP_TAP_X, MINIMAP_TAP_Y)
-        delay(700)
-        tap(FLOOR21_MAP_EAST_X, FLOOR21_MAP_EAST_Y)
-        delay(500)
-        tap(MAP_CLOSE_X, MAP_CLOSE_Y)
+        autoWalkOnRegionMap(FLOOR21_MAP_EAST_X, FLOOR21_MAP_EAST_Y, walkWaitMs = 500L)
     }
 
     private suspend fun handleChoiceTotemFloor() {
