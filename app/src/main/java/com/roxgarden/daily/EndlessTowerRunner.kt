@@ -155,16 +155,16 @@ class EndlessTowerRunner(
         // Minimap & Region Map (terukur langsung dari screenshot 1280x720)
         private const val MINIMAP_TAP_X = 0.922f       // 1180 / 1280
         private const val MINIMAP_TAP_Y = 0.181f       // 130 / 720
-        private const val MAP_CLOSE_X = 0.969f         // 1240 / 1280
-        private const val MAP_CLOSE_Y = 0.118f         // 85 / 720
+        private const val MAP_CLOSE_X = 0.973f         // 1245 / 1280 (terverifikasi live tepat di pusat X pink)
+        private const val MAP_CLOSE_Y = 0.114f         // 82 / 720
         private const val FLOOR21_MAP_MERCHANT_X = 0.777f // 995 / 1280 (depan meja Louis / ceruk Selatan)
         private const val FLOOR21_MAP_MERCHANT_Y = 0.505f // 364 / 720
         private const val FLOOR21_MAP_EAST_X = 0.898f  // 1150 / 1280 (di dalam dinding Timur tepat di portal)
         private const val FLOOR21_MAP_EAST_Y = 0.467f  // 336 / 720
         private const val BOSS_MAP_CENTER_X = 0.791f   // 1012 / 1280 (tengah arena Boss)
         private const val BOSS_MAP_CENTER_Y = 0.475f   // 342 / 720
-        private const val TOTEM_MAP_LEFT_X = 0.756f    // 968 / 1280 (ujung persimpangan kiri - Totem Greatest General)
-        private const val TOTEM_MAP_LEFT_Y = 0.493f    // 355 / 720
+        private const val TOTEM_MAP_JUNCTION_X = 0.785f // 1005 / 1280 (pusat persimpangan T sebelum barrier biru!)
+        private const val TOTEM_MAP_JUNCTION_Y = 0.493f // 355 / 720
         private const val TOTEM_MAP_CHEST_X = 0.691f   // 885 / 1280 (ruang peti sisi kiri pasca totem hancur)
         private const val TOTEM_MAP_CHEST_Y = 0.493f   // 355 / 720
         private val BOSS_MAP_QUADRANTS = arrayOf(
@@ -200,11 +200,12 @@ class EndlessTowerRunner(
                     if (f != null && f in 1..200) return f
                 }
             }
-            // Fallback: kadang OCR memecah "Floor" dan "21" menjadi dua kotak berdekatan di kanan-atas.
-            val hasFloorLabel = texts.any {
-                it.cxFrac >= 0.85f && it.cyFrac <= 0.12f && norm(it.text).contains("floor")
+            // Fallback: kadang OCR memecah "Floor" (atau terbaca "Flo"/"Foor") dan "24" menjadi dua kotak di kanan-atas.
+            val hasFloorHeader = isEndlessTowerBannerVisible(texts) || texts.any {
+                it.cxFrac >= 0.85f && it.cyFrac <= 0.12f &&
+                    (norm(it.text).contains("floor") || norm(it.text).contains("flor") || norm(it.text).contains("foor"))
             }
-            if (hasFloorLabel) {
+            if (hasFloorHeader) {
                 for (hit in texts) {
                     if (hit.cxFrac < 0.93f || hit.cyFrac > 0.09f) continue
                     val trimmed = hit.text.trim()
@@ -753,8 +754,11 @@ class EndlessTowerRunner(
                     EtRoomType.CHOICE_TOTEM -> {
                         hud("🗼 F$floor: ke totem persimpangan")
                         if (totemReachedFloor != floor) {
-                            Log.d(TAG, "F$floor: Auto-walk Minimap ke Totem kiri ($TOTEM_MAP_LEFT_X,$TOTEM_MAP_LEFT_Y)")
-                            autoWalkOnRegionMap(TOTEM_MAP_LEFT_X, TOTEM_MAP_LEFT_Y, walkWaitMs = 2800L)
+                            Log.d(TAG, "F$floor: Auto-walk Minimap ke persimpangan T ($TOTEM_MAP_JUNCTION_X,$TOTEM_MAP_JUNCTION_Y)")
+                            autoWalkOnRegionMap(TOTEM_MAP_JUNCTION_X, TOTEM_MAP_JUNCTION_Y, walkWaitMs = 3000L)
+                            // Geser singkat ke kiri mendekati totem kiri agar melee juga masuk jarak serang
+                            swipe(JOY_CX, JOY_CY, JOY_CX - 0.08f, JOY_CY, 550L)
+                            delay(400)
                             totemReachedFloor = floor
                         }
                         handleChoiceTotemAttack()
@@ -1250,16 +1254,18 @@ class EndlessTowerRunner(
      */
     private suspend fun autoWalkOnRegionMap(targetXFrac: Float, targetYFrac: Float, walkWaitMs: Long = 2000L) {
         tap(MINIMAP_TAP_X, MINIMAP_TAP_Y)
-        delay(850)
+        delay(900)
         tap(targetXFrac, targetYFrac)
-        delay(650)
-        tap(MAP_CLOSE_X, MAP_CLOSE_Y)
-        delay(600)
-        // Pastikan Region Map benar-benar tertutup sebelum melanjutkan OCR layar 3D
-        val checkHits = runOcrHits()
-        if (checkHits.any { norm(it.text).contains("mapinfo") }) {
+        delay(900)
+        // Pastikan Region Map benar-benar tertutup (maks 2x tap X) sebelum melanjutkan OCR layar 3D
+        repeat(2) {
             tap(MAP_CLOSE_X, MAP_CLOSE_Y)
-            delay(500)
+            delay(650)
+            val checkHits = runOcrHits()
+            if (checkHits.none { norm(it.text).contains("mapinfo") }) {
+                delay(walkWaitMs)
+                return
+            }
         }
         delay(walkWaitMs)
     }

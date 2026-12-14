@@ -27,6 +27,14 @@ class EndlessTowerRunnerTest {
             OcrTextHit("21", 0.96f, 0.06f)
         )
         assertEquals(21, EndlessTowerRunner.parseFloorNumber(hits))
+
+        // OCR kadang memotong kata "Floor" -> "Flo", tetap harus baca angka 24 selama banner Endless Tower tampil
+        val glitchHits = listOf(
+            OcrTextHit("Endless Tower", 0.90f, 0.03f),
+            OcrTextHit("Flo", 0.96f, 0.02f),
+            OcrTextHit("24", 0.97f, 0.05f)
+        )
+        assertEquals(24, EndlessTowerRunner.parseFloorNumber(glitchHits))
     }
 
     @Test
