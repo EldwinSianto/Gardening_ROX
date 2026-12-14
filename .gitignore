@@ -30,3 +30,11 @@ captcha_train/*.log
 
 # Screenshot debug ad-hoc dari adb exec-out screencap (bukan aset)
 .tmp_*.png
+
+# ── et_vision: venv, dataset gambar, runs training & checkpoint besar ──
+et_vision/.venv/
+et_vision/dataset/
+et_vision/runs/
+et_vision/models/
+et_vision/*.pt
+et_vision/*.onnx

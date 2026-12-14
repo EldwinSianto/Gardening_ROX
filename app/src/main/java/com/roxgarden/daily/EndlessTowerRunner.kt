@@ -81,6 +81,7 @@ class EndlessTowerRunner(
     private val markActivity: () -> Unit,
     private val ensureAutoFightOn: suspend () -> Unit = {},
     private val ensureAutoFightOff: suspend () -> Unit = {},
+    private val visionDetector: () -> EtVisionDetector? = { null },
     private val isRunning: () -> Boolean = { true }
 ) {
     companion object {
@@ -1057,8 +1058,8 @@ class EndlessTowerRunner(
             worldHits = runOcrHits()
         }
 
-        // 2. Cari NPC Vienna Lindra (Sundries Store) lewat OCR; putar kamera 3D hingga 360° jika tertutup bukit
-        var npcPt = findSundriesNpcTapPoint(worldHits)
+        // 2. Cari NPC Vienna Lindra (Sundries Store) lewat YOLO-seg (jika tersedia) lalu OCR; putar kamera 3D jika tertutup bukit
+        var npcPt = detectBestVisionPoint(EtVisionClass.NPC_SUNDRIES) ?: findSundriesNpcTapPoint(worldHits)
         for (panTry in 0..3) {
             if (npcPt != null || !isRunning()) break
             if (panTry < 3) {
@@ -1071,7 +1072,7 @@ class EndlessTowerRunner(
                 delay(900)
             }
             worldHits = runOcrHits()
-            npcPt = findSundriesNpcTapPoint(worldHits)
+            npcPt = detectBestVisionPoint(EtVisionClass.NPC_SUNDRIES) ?: findSundriesNpcTapPoint(worldHits)
         }
 
         if (npcPt != null) {
@@ -1173,10 +1174,10 @@ class EndlessTowerRunner(
         var storeOpen = false
         for (openTry in 1..2) {
             if (!isRunning()) return 0
-            val roomHits = runOcrHits()
-            val npcPt = findMerchantNpcTapPoint(roomHits)
+            val visionNpc = detectBestVisionPoint(EtVisionClass.NPC_MERCHANT)
+            val npcPt = visionNpc ?: findMerchantNpcTapPoint(runOcrHits())
             if (npcPt != null) {
-                Log.d(TAG, "Tap NPC Louis (Merchant) via OCR di (${npcPt.first},${npcPt.second}) (ke-$openTry/2)")
+                Log.d(TAG, "Tap NPC Louis (Merchant) via ${if (visionNpc != null) "YOLO-seg" else "OCR"} di (${npcPt.first},${npcPt.second}) (ke-$openTry/2)")
                 tap(npcPt.first, npcPt.second)
             } else {
                 Log.d(TAG, "Label Louis tidak terbaca -> fallback tap ($MERCHANT_NPC_TAP_X,$MERCHANT_NPC_TAP_Y)")
@@ -1270,16 +1271,31 @@ class EndlessTowerRunner(
         delay(walkWaitMs)
     }
 
+    private fun detectBestVisionPoint(cls: EtVisionClass, minConf: Float = 0.40f): Pair<Float, Float>? {
+        val det = visionDetector() ?: return null
+        val bmp = capture() ?: return null
+        return try {
+            val hit = det.detect(bmp, minConf).firstOrNull { it.cls == cls } ?: return null
+            hit.cxFrac to hit.cyFrac
+        } finally {
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+    }
+
     /**
-     * Loop cepat khusus piksel (TANPA OCR 2 detik di sela langkah) untuk meluncur mulus
+     * Loop cepat khusus piksel/YOLO-seg (TANPA OCR 2 detik di sela langkah) untuk meluncur mulus
      * ke pusat portal berwarna yang sudah terlihat di layar.
-     * Return true bila karakter sudah berdiri tepat di pusat portal, false bila portal tidak terlihat.
+     * Prioritas deteksi: model `YOLO11n-seg` (`EtVisionClass.PORTAL`) bila sudah di-deploy,
+     * fallback ke `findColoredPortalCenter()` berbasis warna.
      */
     private suspend fun steerOntoVisiblePortalFast(): Boolean {
         for (step in 1..5) {
             if (!isRunning()) return false
             val bmp = capture() ?: return false
-            val portal = findColoredPortalCenter(bmp)
+            val visionPortal = visionDetector()?.detect(bmp, 0.40f)
+                ?.firstOrNull { it.cls == EtVisionClass.PORTAL }
+                ?.let { PortalPoint(it.cxFrac, it.cyFrac, 100, "YOLO") }
+            val portal = visionPortal ?: findColoredPortalCenter(bmp)
             bmp.recycle()
             if (portal == null) return false
             val move = computePortalJoystickSwipe(portal.xFrac, portal.yFrac)

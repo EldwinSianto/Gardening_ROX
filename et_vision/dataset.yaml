@@ -1,0 +1,15 @@
+# Dataset konfigurasi YOLO11n-seg untuk Endless Tower (ROX 1280x720)
+# Format label: YOLO-seg normalized polygon (<class_id> x1 y1 x2 y2 ... xn yn)
+path: dataset
+train: images/train
+val: images/val
+
+names:
+  0: portal          # Portal keluar Boss Floor (Biru / Merah / Oranye / Hijau)
+  1: totem           # Totem Greatest General di lantai pilihan (Lantai 4, 24, 44...)
+  2: chest_closed    # Peti harta tertutup yang harus dibuka (bukan peti emas terbuka Claimed)
+  3: npc_merchant    # Louis (Mysterious Endless Merchant) di Lantai 21, 41, 61...
+  4: npc_sundries    # Vienna Lindra (Sundries Store) di Byalan Island
+  5: endless_stone   # Batu Endless Stone (pintu masuk Endless Tower di Byalan Island)
+  6: blue_barrier    # Penghalang energi biru di lantai pilihan (Lantai 4, 24, 44...)
+  7: walkable_floor  # Area lantai / jembatan yang bisa diinjak karakter

@@ -71,6 +71,7 @@ import com.roxgarden.daily.CarnivalScanner
 import com.roxgarden.daily.CocMissionRunner
 import com.roxgarden.daily.DailyMissionRunner
 import com.roxgarden.daily.EndlessTowerRunner
+import com.roxgarden.daily.EtVisionDetector
 import com.roxgarden.daily.GuildOrderRunner
 import com.roxgarden.daily.OdinManager
 
@@ -457,6 +458,7 @@ class GardenService : AccessibilityService() {
     ) = jobCoordinator.startCocMission(merchantGroup, maxOrders)
 
     // ── ENDLESS TOWER (fitur terpisah, bisa dibuang) ───────────────────────
+    private val etVisionDetector by lazy { EtVisionDetector.tryCreate(this) }
     private val endlessTowerRunner by lazy {
         EndlessTowerRunner(
             capture = { captureScreen() },
@@ -470,6 +472,7 @@ class GardenService : AccessibilityService() {
             markActivity = { markGardenActivity() },
             ensureAutoFightOn = { odinManager.ensureAutoFightOn() },
             ensureAutoFightOff = { odinManager.ensureAutoFightOff() },
+            visionDetector = { etVisionDetector },
             isRunning = { isRunning }
         )
     }
