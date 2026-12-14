@@ -68,6 +68,17 @@ class EndlessTowerRunnerTest {
             EtRoomType.REST_SHOP_FLOOR,
             EndlessTowerRunner.classifyRoom(listOf(OcrTextHit("Players ready", 0.72f, 0.34f)))
         )
+        // OCR terpotong oleh tombol Leave di Lantai 21 ("Mysterious Endl" + "yers read")
+        assertEquals(
+            EtRoomType.REST_SHOP_FLOOR,
+            EndlessTowerRunner.classifyRoom(
+                listOf(
+                    OcrTextHit("Mysterious Endl", 0.75f, 0.27f),
+                    OcrTextHit("yers read", 0.73f, 0.34f),
+                    OcrTextHit("0/1", 0.79f, 0.34f)
+                )
+            )
+        )
         assertEquals(
             EtRoomType.BOSS_PORTAL,
             EndlessTowerRunner.classifyRoom(

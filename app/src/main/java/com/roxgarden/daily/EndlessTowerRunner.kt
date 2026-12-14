@@ -192,7 +192,7 @@ class EndlessTowerRunner(
             }
             if (hasFloorLabel) {
                 for (hit in texts) {
-                    if (hit.cxFrac < 0.90f || hit.cyFrac > 0.14f) continue
+                    if (hit.cxFrac < 0.93f || hit.cyFrac > 0.09f) continue
                     val trimmed = hit.text.trim()
                     if (PURE_INT_REGEX.matches(trimmed)) {
                         val f = trimmed.toIntOrNull()
@@ -267,8 +267,11 @@ class EndlessTowerRunner(
             val objHits = texts.filter { it.cxFrac in 0.62f..0.95f && it.cyFrac in 0.25f..0.50f }
             val objNorm = objHits.map { norm(it.text) }
 
-            if (objNorm.any { it.contains("playersready") || it.contains("playerready") || it.contains("ready") } ||
-                allNorm.any { it.contains("mysteriousendless") || it.contains("endlessmerchant") }) {
+            if (objNorm.any {
+                    it.contains("playersread") || it.contains("playerread") ||
+                        it.contains("yersread") || it.contains("ersread") || it.contains("ready")
+                } ||
+                allNorm.any { it.contains("mysteriousend") || it.contains("endlessmerch") }) {
                 return EtRoomType.REST_SHOP_FLOOR
             }
             if (objNorm.any { it.contains("defeated") }) {
