@@ -76,6 +76,25 @@ internal class QuestTrackerScanner(
         private const val QUEST_TAB_X = 0.018f
         private const val QUEST_TAB_Y = 0.345f
 
+        internal const val EMPTY_TRACKER_STOP_STREAK = 2
+
+        /**
+         * True bila penyisiran tracker wajib berhenti:
+         * - isi tracker tidak berubah setelah scroll (sudah mentok di bawah), ATAU
+         * - tracker kosong berturut-turut >= [maxEmptyStreak] (tertutup cutscene/panel),
+         *   agar tidak menggulung layar kosong sampai 40× (~2 menit).
+         */
+        internal fun shouldStopTrackerScroll(
+            currentFp: String,
+            previousFp: String,
+            emptyStreak: Int,
+            maxEmptyStreak: Int = EMPTY_TRACKER_STOP_STREAK
+        ): Boolean {
+            if (currentFp.isNotEmpty() && currentFp == previousFp) return true
+            if (currentFp.isEmpty() && emptyStreak >= maxEmptyStreak) return true
+            return false
+        }
+
         private const val TRACKER_SCROLL_HARD_CAP = 40
         // Pengaman jumlah entry yang boleh dicoba dalam satu penyisiran. Sekarang tiap tap
         // diikuti pembacaan ulang, jadi loop bisa berputar tanpa menggulung sama sekali —
@@ -318,6 +337,7 @@ internal class QuestTrackerScanner(
         val triedText = mutableSetOf<String>()
         val triedPos = mutableSetOf<Int>()
         var prevFp = ""
+        var emptyStreak = 0
         var scroll = 0
         var taps = 0
         while (scroll < TRACKER_SCROLL_HARD_CAP && taps < MAX_ENTRY_TAPS) {
@@ -382,8 +402,13 @@ internal class QuestTrackerScanner(
             }
 
             // Tidak ada kandidat baru di posisi ini -> barulah menggulung.
-            if (t.fingerprint.isNotEmpty() && t.fingerprint == prevFp) {
-                Log.d(TAG, "isi tracker tidak berubah setelah scroll -> sudah mentok di bawah")
+            emptyStreak = if (t.fingerprint.isEmpty()) emptyStreak + 1 else 0
+            if (shouldStopTrackerScroll(t.fingerprint, prevFp, emptyStreak)) {
+                if (t.fingerprint.isEmpty()) {
+                    Log.w(TAG, "tracker kosong ${emptyStreak}× berturut-turut (tertutup cutscene/panel?) -> hentikan scroll dini")
+                } else {
+                    Log.d(TAG, "isi tracker tidak berubah setelah scroll -> sudah mentok di bawah")
+                }
                 break
             }
             prevFp = t.fingerprint

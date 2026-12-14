@@ -53,4 +53,12 @@ class QuestTrackerScannerTest {
         val areaFrac = (roi.rightFrac - roi.leftFrac) * (roi.bottomFrac - roi.topFrac)
         assertTrue("ROI area should be < 0.20 of full screen, was $areaFrac", areaFrac < 0.20f)
     }
+
+    @Test
+    fun shouldStopTrackerScroll_stopsOnDuplicateOrRepeatedEmptyReads() {
+        assertFalse(QuestTrackerScanner.shouldStopTrackerScroll("abc", "def", 0))
+        assertTrue(QuestTrackerScanner.shouldStopTrackerScroll("abc", "abc", 0))
+        assertFalse(QuestTrackerScanner.shouldStopTrackerScroll("", "", 1))
+        assertTrue(QuestTrackerScanner.shouldStopTrackerScroll("", "", 2))
+    }
 }

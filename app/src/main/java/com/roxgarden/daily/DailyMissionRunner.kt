@@ -968,6 +968,23 @@ class DailyMissionRunner(
             }
 
             if (!flying) {
+                // Cutscene dialog NPC bisa muncul TEPAT sesudah Submit (menyembunyikan HUD & tracker).
+                var skippedAny = false
+                repeat(2) {
+                    if (skipCutsceneIfAny()) {
+                        skippedAny = true
+                        delay(D_SETTLE)
+                    } else {
+                        return@repeat
+                    }
+                }
+                if (skippedAny && tapFlyWing(1500L)) {
+                    Log.d(TAG, "Fly Wing muncul sesudah Skip cutscene pasca-Submit -> langsung terbang")
+                    flying = true
+                }
+            }
+
+            if (!flying) {
                 // TERMINASI BERBASIS PERILAKU: tidak ada entry [Daily] yang memunculkan wing =
                 // tidak ada misi papan tersisa = SELESAI, bukan error. Benar untuk 10 misi penuh
                 // maupun sisa sebagian (mis. sebagian sudah dikerjakan manual).
@@ -977,6 +994,7 @@ class DailyMissionRunner(
                     // Kemungkinan panel promo (Companion Special Pack / Chat) terbuka dan
                     // menutupi quest tracker; tutup paksa sekali lalu coba pilih quest lagi.
                     Log.d(TAG, "tracker kosong -> tutup panel/toolbar tak terduga lalu cek ulang quest")
+                    if (skipCutsceneIfAny()) delay(D_SETTLE)
                     closePanels()
                     collapseTopToolbarIfOpen()
                     delay(D_SETTLE)
