@@ -10,6 +10,8 @@ import com.roxgarden.core.CarnivalTaskId
 import com.roxgarden.core.CarnivalTaskStatus
 import com.roxgarden.core.ScreenId
 import com.roxgarden.core.UiScreenGraph
+import com.roxgarden.vision.RoxUiClass
+import com.roxgarden.vision.RoxUiDetector
 /**
  * Pemindai status tugas harian lewat panel Carnival.
  *
@@ -24,7 +26,8 @@ class CarnivalScanner(
     private val ocrProvider: () -> OcrProcessor?,
     private val loadAsset: (String) -> Bitmap?,
     private val hud: (String) -> Unit,
-    private val closePanels: suspend () -> Unit
+    private val closePanels: suspend () -> Unit,
+    private val uiDetectorProvider: () -> RoxUiDetector? = { null }
 ) {
     companion object {
         private const val TAG = "CarnivalScanner"
@@ -170,6 +173,23 @@ class CarnivalScanner(
     }
 
     private suspend fun findAndTapCarnival(tries: Int): Boolean {
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val screen = captureRetry()
+            if (screen != null) {
+                val sw = screen.width.toFloat(); val sh = screen.height.toFloat()
+                val frame = try { uiDet.detectFrame(screen) } finally { screen.recycle() }
+                val carnHit = frame.best(RoxUiClass.CARNIVAL_ICON, 0.45f)
+                if (carnHit != null) {
+                    val (tx, ty) = carnHit.centerPx(sw, sh)
+                    Log.d(TAG, "Carnival via YOLO (${tx.toInt()},${ty.toInt()}) conf=${"%.2f".format(carnHit.confidence)} (${frame.inferenceMs}ms)")
+                    tap(tx, ty)
+                    return true
+                }
+                if (frame.toolbarExpanded(0.50f) == false) return false
+            }
+        }
+
         val tmpl = getTemplate("map_icons/carnival.png")
         if (tmpl != null) {
             repeat(tries) {
@@ -211,8 +231,16 @@ class CarnivalScanner(
     }
 
     private suspend fun isCarnivalPanelOpen(): Boolean {
-        val ocr = ocrProvider() ?: return false
         val screen = captureRetry() ?: return false
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val frame = uiDet.detectFrame(screen)
+            if (frame.has(RoxUiClass.MISSION_BOARD_CARD, 0.55f)) {
+                screen.recycle()
+                return true
+            }
+        }
+        val ocr = ocrProvider() ?: run { screen.recycle(); return false }
         val h = screen.height.toFloat()
         val joined = try {
             val res = ocr.processImage(screen, includeAllConfidenceScores = true)
@@ -229,6 +257,44 @@ class CarnivalScanner(
     }
 
     private suspend fun openCarnival(): Boolean {
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val shot0 = captureRetry()
+            if (shot0 != null) {
+                val w0 = shot0.width.toFloat(); val h0 = shot0.height.toFloat()
+                val f0 = try { uiDet.detectFrame(shot0) } finally { shot0.recycle() }
+                if (f0.has(RoxUiClass.MISSION_BOARD_CARD, 0.55f)) return true
+                val carnHit = f0.best(RoxUiClass.CARNIVAL_ICON, 0.45f)
+                if (carnHit != null) {
+                    val (tx, ty) = carnHit.centerPx(w0, h0)
+                    tap(tx, ty)
+                    delay(D_OPEN)
+                    if (isCarnivalPanelOpen()) return true
+                } else {
+                    when (f0.toolbarExpanded(0.45f)) {
+                        false -> {
+                            val toggle = f0.best(RoxUiClass.TOOLBAR_TOGGLE_CLOSED, 0.45f)
+                            val (tx, ty) = toggle?.centerPx(w0, h0) ?: (TOOLBAR_TOGGLE_X * w0 to TOOLBAR_TOGGLE_Y * h0)
+                            Log.d(TAG, "openCarnival YOLO: toolbar terlipat -> buka toolbar (${tx.toInt()},${ty.toInt()})")
+                            tap(tx, ty)
+                            delay(D_SETTLE)
+                            if (!findAndTapCarnival(1)) {
+                                tap(CARNIVAL_FALLBACK_X * w0, CARNIVAL_FALLBACK_Y * h0)
+                            }
+                            delay(D_OPEN)
+                            if (isCarnivalPanelOpen()) return true
+                        }
+                        true -> {
+                            Log.d(TAG, "openCarnival YOLO: toolbar sudah terbuka -> tap Carnival langsung")
+                            tap(CARNIVAL_FALLBACK_X * w0, CARNIVAL_FALLBACK_Y * h0)
+                            delay(D_OPEN)
+                            if (isCarnivalPanelOpen()) return true
+                        }
+                        null -> Unit
+                    }
+                }
+            }
+        }
         if (isCarnivalPanelOpen()) return true
         if (findAndTapCarnival(1)) {
             delay(D_OPEN)
@@ -304,7 +370,11 @@ class CarnivalScanner(
                 }
             }
         }
-        val mbCheck = (doneTmpl != null && findTemplate(screen, doneTmpl, MB_DONE_RECT, MB_DONE_THRESHOLD) != null) ||
+        val uiFrame = uiDetectorProvider()?.detectFrame(screen)
+        val yoloMbCard = uiFrame?.has(RoxUiClass.MISSION_BOARD_CARD, 0.50f) == true
+        val yoloMbCheck = yoloMbCard && (uiFrame?.bestInRect(RoxUiClass.MISSION_DONE_CHECK, MB_DONE_RECT, 0.50f) != null)
+        val mbCheck = yoloMbCheck ||
+            (doneTmpl != null && findTemplate(screen, doneTmpl, MB_DONE_RECT, MB_DONE_THRESHOLD) != null) ||
             (mbX != null && mbY != null && hasGreenCheckmark(screen, mbX, mbY, "MissionBoard"))
         val mbDone = if (mbCur != null && mbMax != null && mbCur!! < mbMax!!) false
         else mbCheck || (mbCur != null && mbMax != null && mbCur!! >= mbMax!!)
@@ -478,10 +548,30 @@ class CarnivalScanner(
      * setelah panel Carnival ditutup — menutupi tombol/orb Gardening. Tutup kembali jika terdeteksi.
      */
     private suspend fun collapseTopToolbarIfOpen() {
-        val ocr = ocrProvider() ?: return
         val screen = captureRetry() ?: return
         val w = screen.width.toFloat()
         val h = screen.height.toFloat()
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val frame = uiDet.detectFrame(screen)
+            when (frame.toolbarExpanded(0.45f)) {
+                false -> {
+                    screen.recycle()
+                    return
+                }
+                true -> {
+                    val toggle = frame.best(RoxUiClass.TOOLBAR_TOGGLE_OPEN, 0.45f)
+                    val (tx, ty) = toggle?.centerPx(w, h) ?: (w * TOOLBAR_TOGGLE_X to h * TOOLBAR_TOGGLE_Y)
+                    screen.recycle()
+                    Log.d(TAG, "Toolbar kanan atas masih terbuka pasca Carnival (YOLO ${frame.inferenceMs}ms) → tap toggle untuk melipat")
+                    tap(tx, ty)
+                    delay(800)
+                    return
+                }
+                null -> Unit
+            }
+        }
+        val ocr = ocrProvider() ?: run { screen.recycle(); return }
         val joined = try {
             val res = ocr.processImage(screen, includeAllConfidenceScores = true)
             res.texts.indices.filter { i ->

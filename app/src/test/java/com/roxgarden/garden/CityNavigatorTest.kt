@@ -1,7 +1,10 @@
 package com.roxgarden.garden
 
+import com.roxgarden.garden.CityNavigator.Companion.LifeOpenState
 import com.roxgarden.garden.CityNavigator.Companion.ScrollDirection
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -191,5 +194,53 @@ class CityNavigatorTest {
             val gap = indices[i] - indices[i - 1]
             assertTrue("Jarak antar anchor terlalu lebar ($gap) di ${indices[i - 1]}..${indices[i]}", gap <= 9)
         }
+    }
+
+    @Test
+    fun classifyAfterLifeTapDetectsDirectGardeningEncyclopediaAndOtherSubPanels() {
+        // Kasus nyata di device 16384: tap Life langsung membuka Gardening Encyclopedia (Level 11)
+        val directEncyc = listOf(
+            "Gardening Level:11",
+            "9597/80000",
+            "Gardening Encyclopedia:13/105",
+            "Wheat",
+            "Common Area",
+            "Prontera South Gate [Channel 1]"
+        )
+        assertEquals(LifeOpenState.ALREADY_GARDENING_ENCYCLOPEDIA, CityNavigator.classifyAfterLifeTap(directEncyc))
+
+        // Kasus sub-panel Life lain (mis. Mining atau Fishing terakhir dibuka)
+        val miningEncyc = listOf("Mining Level:8", "Mining Encyclopedia:5/30", "Copper Ore")
+        assertEquals(LifeOpenState.OTHER_LIFE_SUBPANEL, CityNavigator.classifyAfterLifeTap(miningEncyc))
+
+        // Kasus halaman kartu Ro Life normal
+        val lifeOverview = listOf("RO Life", "Mining", "Fishing", "Gardening", "Smelting", "Cooking")
+        assertEquals(LifeOpenState.LIFE_OVERVIEW, CityNavigator.classifyAfterLifeTap(lifeOverview))
+
+        // Kasus tap Life meleset (masih di HUD utama)
+        val hudMain = listOf("St. Darmaint East", "Quest", "Party", "World")
+        assertEquals(LifeOpenState.UNKNOWN, CityNavigator.classifyAfterLifeTap(hudMain))
+    }
+
+    @Test
+    fun findGardeningCardPointFindsCardLabelAndIgnoresEncyclopediaHeaders() {
+        val overviewItems = listOf(
+            Triple("Mining", 0.25f, 0.45f),
+            Triple("Fishing", 0.50f, 0.45f),
+            Triple("Gardening", 0.38f, 0.72f),
+            Triple("Lv.11", 0.42f, 0.78f)
+        )
+        val pt = CityNavigator.findGardeningCardPoint(overviewItems)
+        assertNotNull(pt)
+        assertEquals(0.38f, pt!!.first, 0.001f)
+        assertEquals(0.72f, pt.second, 0.001f)
+
+        // Header di dalam Gardening Encyclopedia tidak boleh dikira kartu Gardening di Ro Life
+        val encycItems = listOf(
+            Triple("Gardening Level:11", 0.20f, 0.17f),
+            Triple("Gardening Encyclopedia:13/105", 0.23f, 0.28f),
+            Triple("Gardening EXP", 0.64f, 0.20f)
+        )
+        assertNull(CityNavigator.findGardeningCardPoint(encycItems))
     }
 }

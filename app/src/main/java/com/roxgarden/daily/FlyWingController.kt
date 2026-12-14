@@ -2,6 +2,8 @@ package com.roxgarden.daily
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.roxgarden.vision.RoxUiClass
+import com.roxgarden.vision.RoxUiDetector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -23,7 +25,8 @@ internal class FlyWingController(
     private val getTemplate: (String) -> Bitmap?,
     private val findTemplate: (Bitmap, Bitmap, FloatArray?, Double) -> Pair<Float, Float>?,
     private val setCanonDims: (Float, Float) -> Unit,
-    private val norm: (String) -> String
+    private val norm: (String) -> String,
+    private val uiDetectorProvider: () -> RoxUiDetector? = { null }
 ) {
     companion object {
         private const val TAG = "DailyMission"
@@ -176,15 +179,35 @@ internal class FlyWingController(
     @Volatile internal var flyUseX = 0.675f * 1280f
     @Volatile internal var flyUseY = 0.579f * 720f
 
-    /** Satu capture + satu template match, TANPA captureStable. Inti dari poll. */
+    /** Satu capture + template match (dan fallback YOLO pada frame yang sama), TANPA captureStable. Inti dari poll. */
     suspend fun flyWingIconNow(): Pair<Float, Float>? {
-        val tmpl = getTemplate("map_icons/fly_wing.png") ?: return null
         // Capture gagal = anggap belum ada; poll berikutnya yang mengulang, bukan retry di sini.
         val screen = capture() ?: return null
-        val pos = withContext(Dispatchers.Default) {
-            findTemplate(screen, tmpl, FLY_WING_RECT, FLY_WING_THRESHOLD)
+        val sw = screen.width.toFloat(); val sh = screen.height.toFloat()
+        val tmpl = getTemplate("map_icons/fly_wing.png")
+        val pos = try {
+            val tmplHit = if (tmpl != null) {
+                withContext(Dispatchers.Default) {
+                    findTemplate(screen, tmpl, FLY_WING_RECT, FLY_WING_THRESHOLD)
+                }
+            } else {
+                null
+            }
+            if (tmplHit != null) {
+                tmplHit
+            } else {
+                val yoloHit = uiDetectorProvider()?.detectFrame(screen)?.best(RoxUiClass.FLY_WING_POPUP, 0.55f)
+                if (yoloHit != null) {
+                    val center = yoloHit.centerPx(sw, sh)
+                    Log.d(TAG, "YOLO fly_wing_popup (conf=${"%.2f".format(yoloHit.confidence)}) di (${center.first.toInt()},${center.second.toInt()})")
+                    center
+                } else {
+                    null
+                }
+            }
+        } finally {
+            screen.recycle()
         }
-        screen.recycle()
         return pos
     }
 

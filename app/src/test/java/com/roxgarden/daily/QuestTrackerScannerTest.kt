@@ -27,4 +27,19 @@ class QuestTrackerScannerTest {
         assertFalse(QuestTrackerScanner.isDailyTag("[Main] A Folk Remedy"))
         assertFalse(QuestTrackerScanner.isDailyTag("[Side] Tutorial"))
     }
+
+    @Test
+    fun looksLikeNonQuestTab_returnsTrueForNonQuestTexts() {
+        assertTrue(QuestTrackerScanner.looksLikeNonQuestTab(listOf("TobatGaes", "145")))
+    }
+
+    @Test
+    fun looksLikeNonQuestTab_returnsFalseForQuestTexts() {
+        assertFalse(QuestTrackerScanner.looksLikeNonQuestTab(listOf("[Main] One Final Wish", "Talk to Lorraine")))
+    }
+
+    @Test
+    fun looksLikeNonQuestTab_returnsFalseForEmptyList() {
+        assertFalse(QuestTrackerScanner.looksLikeNonQuestTab(emptyList()))
+    }
 }

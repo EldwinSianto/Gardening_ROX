@@ -31,6 +31,7 @@ import com.roxgarden.ocr.ModelManager
 import com.roxgarden.garden.GardenScreenAnalyzer.GameStatus
 import com.roxgarden.garden.GardenScreenAnalyzer.GardeningMode
 import com.roxgarden.garden.GardenScreenAnalyzer.StatusType
+import com.roxgarden.ocr.OcrCropCollector
 import com.roxgarden.ocr.OcrProcessor
 import com.roxgarden.ocr.TextBox
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +75,7 @@ import com.roxgarden.daily.EndlessTowerRunner
 import com.roxgarden.daily.EtVisionDetector
 import com.roxgarden.daily.GuildOrderRunner
 import com.roxgarden.daily.OdinManager
+import com.roxgarden.vision.RoxUiDetector
 
 class GardenService : AccessibilityService() {
 
@@ -238,6 +240,9 @@ class GardenService : AccessibilityService() {
     // OCR khusus captcha (rec model di-train sendiri untuk digit + - *)
     private var captchaOcrProcessor: OcrProcessor? = null
 
+    // Detektor visual universal 18 elemen UI ROX (YOLO11n ONNX, ~15-25 ms CPU).
+    @Volatile private var roxUiDetector: RoxUiDetector? = null
+
     // ── WEATHER SCAN (fitur terpisah, bisa dihapus tanpa efek ke lainnya) ──
     private val weatherScanner by lazy {
         WeatherScanner(
@@ -279,7 +284,8 @@ class GardenService : AccessibilityService() {
             },
             loadGridOrders = {
                 getSharedPreferences("plant_grid_order", MODE_PRIVATE).getString("orders", null)
-            }
+            },
+            uiDetectorProvider = { roxUiDetector }
         )
     }
 
@@ -299,7 +305,8 @@ class GardenService : AccessibilityService() {
             isCaptchaActive = { isHandlingCaptcha },
             closePanels = { cityNavigator.closePanels() },
             markActivity = { markGardenActivity() },
-            markRegion = { r -> debugOverlay?.markActiveRect(r) }
+            markRegion = { r -> debugOverlay?.markActiveRect(r) },
+            uiDetectorProvider = { roxUiDetector }
         )
     }
 
@@ -504,7 +511,8 @@ class GardenService : AccessibilityService() {
             isCaptchaActive = { isHandlingCaptcha },
             closePanels = { cityNavigator.closePanels() },
             markActivity = { markGardenActivity() },
-            setFloatingPassThrough = { pass -> floatingControl?.setTouchPassThrough(pass) }
+            setFloatingPassThrough = { pass -> floatingControl?.setTouchPassThrough(pass) },
+            uiDetectorProvider = { roxUiDetector }
         )
     }
 
@@ -522,7 +530,8 @@ class GardenService : AccessibilityService() {
                 catch (_: Throwable) { null }
             },
             hud = { text -> hud(text) },
-            closePanels = { cityNavigator.closePanels() }
+            closePanels = { cityNavigator.closePanels() },
+            uiDetectorProvider = { roxUiDetector }
         )
     }
 
@@ -792,7 +801,12 @@ class GardenService : AccessibilityService() {
                 Log.d(TAG, "Initializing RapidOCR...")
                 val mm = ModelManager(applicationContext)
                 val modelFiles = mm.ensureModels()
-                val baseOcr = OcrProcessor(applicationContext, modelFiles)
+                val cropCollector = OcrCropCollector.forAndroid(applicationContext)
+                val baseOcr = OcrProcessor(
+                    context = applicationContext,
+                    modelFiles = modelFiles,
+                    cropCollector = cropCollector
+                )
                 ocrProcessor = baseOcr
                 // OCR khusus captcha — berbagi sesi det+cls dari OCR utama (hemat RAM ~20-40 MB),
                 // hanya memuat rec.onnx + dict.txt khusus captcha.
@@ -808,7 +822,11 @@ class GardenService : AccessibilityService() {
                     Log.e(TAG, "Captcha OCR init gagal: ${e.message}")
                 }
                 ocrReady = true
-                Log.d(TAG, "RapidOCR ready")
+                if (roxUiDetector == null) {
+                    roxUiDetector = RoxUiDetector.tryCreate(applicationContext)
+                }
+                val (savedCrops, maxCrops) = cropCollector.stats()
+                Log.d(TAG, "RapidOCR ready (ver=${modelFiles.version}, lowConfCrops=$savedCrops/$maxCrops, uiDetector=${roxUiDetector != null})")
             } catch (e: Exception) {
                 Log.e(TAG, "OCR init gagal: ${e.message}")
             }
@@ -884,10 +902,19 @@ class GardenService : AccessibilityService() {
         debugOverlay?.hide()
         botHud?.hide()
         screenCapturer.releaseMediaProjection()
-        // Tutup captchaOcrProcessor duluan (peminjam sesi det+cls) baru ocrProcessor utama (pemilik).
-        captchaOcrProcessor?.close()
-        ocrProcessor?.close()
-        ocrProcessor = null; captchaOcrProcessor = null; ocrReady = false
+        val capOcr = captchaOcrProcessor
+        val baseOcr = ocrProcessor
+        val uiDet = roxUiDetector
+        ocrProcessor = null; captchaOcrProcessor = null; roxUiDetector = null; ocrReady = false
+        if (capOcr != null || baseOcr != null || uiDet != null) {
+            CoroutineScope(Dispatchers.IO).launch {
+                // Tutup peminjam sesi (captcha) dulu, baru pemilik (base) dan UI detector.
+                // close() menunggu OrtSession.run() yang masih berjalan via writeLock tanpa memblokir main thread.
+                runCatching { capOcr?.close() }
+                runCatching { baseOcr?.close() }
+                runCatching { uiDet?.close() }
+            }
+        }
         stopForeground(true)
         floatingControl?.refreshState()
         Log.d(TAG, "Stopped")
@@ -1097,6 +1124,11 @@ class GardenService : AccessibilityService() {
         // service mati (dan `su` yatim tetap memegang fd).
         screenCapturer.destroy()
         rootTouch.close()
+        val uiDet = roxUiDetector
+        roxUiDetector = null
+        if (uiDet != null) {
+            CoroutineScope(Dispatchers.IO).launch { runCatching { uiDet.close() } }
+        }
         super.onDestroy()
     }
 

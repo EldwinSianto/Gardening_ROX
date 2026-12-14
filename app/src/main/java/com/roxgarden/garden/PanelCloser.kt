@@ -6,6 +6,7 @@ import com.roxgarden.ocr.OcrProcessor
 import com.roxgarden.core.ScreenId
 import com.roxgarden.core.UiAction
 import com.roxgarden.core.UiScreenGraph
+import com.roxgarden.vision.RoxUiDetector
 import kotlinx.coroutines.delay
 
 /**
@@ -21,7 +22,8 @@ internal class PanelCloser(
     private val tap: (Float, Float) -> Unit,
     private val tapFrac: (Float, Float) -> Unit,
     private val back: () -> Unit,
-    private val ocrProvider: () -> OcrProcessor?
+    private val ocrProvider: () -> OcrProcessor?,
+    private val uiDetectorProvider: () -> RoxUiDetector? = { null }
 ) {
     /**
      * Status layar. UNKNOWN itu penting: layar loading / kota tanpa tombol Gardening bukan berarti
@@ -184,8 +186,17 @@ internal class PanelCloser(
             Log.d(TAG, "layar sudah bersih (HUD_MAIN), selesai")
             return PanelCloseStep.DONE
         }
-        val pinkClose = UiScreenGraph.findPinkCloseButton(shot)
+        val yoloClose = uiDetectorProvider()?.detectFrame(shot)?.bestDismissButton(0.55f)
+        val pinkClose = if (yoloClose == null) UiScreenGraph.findPinkCloseButton(shot) else null
+        val sw = shot.width.toFloat(); val sh = shot.height.toFloat()
         shot.recycle()
+        if (yoloClose != null) {
+            val (tx, ty) = yoloClose.centerPx(sw, sh)
+            Log.w(TAG, "HUD_MAIN tertutup modal baru (YOLO ${yoloClose.cls} conf=${"%.2f".format(yoloClose.confidence)}) → tap (${tx.toInt()},${ty.toInt()})")
+            tap(tx, ty)
+            delay(1200)
+            return PanelCloseStep.TAPPED
+        }
         if (pinkClose != null) {
             Log.w(TAG, "HUD_MAIN tertutup modal baru (tombol X pink) → tap (${pinkClose.first.toInt()},${pinkClose.second.toInt()})")
             tap(pinkClose.first, pinkClose.second)
@@ -203,10 +214,23 @@ internal class PanelCloser(
 
     /** Layar UNKNOWN: cari tombol X pink dulu; Back hanya kalau terbukti menutupi HP bar. */
     private suspend fun handleUnknownScreen(shot: Bitmap, texts: List<String>, joined: String, unknownBackCount: Int): PanelCloseStep {
-        // Coba deteksi tombol tutup pink besar di pojok kanan atas HANYA jika ada teks UI.
-        val pinkClose = if (texts.isNotEmpty()) UiScreenGraph.findPinkCloseButton(shot) else null
+        // Coba deteksi tombol tutup (YOLO close_x/back_arrow, lalu fallback tombol X pink) HANYA jika ada teks UI atau modal menutupi HUD.
         val unknownCovering = UiScreenGraph.isUnknownModalCoveringHud(shot, joined)
+        val yoloClose = if (texts.isNotEmpty() || unknownCovering) {
+            uiDetectorProvider()?.detectFrame(shot)?.bestDismissButton(0.55f)
+        } else {
+            null
+        }
+        val pinkClose = if (yoloClose == null && texts.isNotEmpty()) UiScreenGraph.findPinkCloseButton(shot) else null
+        val sw = shot.width.toFloat(); val sh = shot.height.toFloat()
         shot.recycle()
+        if (yoloClose != null) {
+            val (tx, ty) = yoloClose.centerPx(sw, sh)
+            Log.w(TAG, "panel UNKNOWN dengan tombol tutup YOLO ${yoloClose.cls} (conf=${"%.2f".format(yoloClose.confidence)}) (${tx.toInt()},${ty.toInt()}) → tap tutup")
+            tap(tx, ty)
+            delay(1200)
+            return PanelCloseStep.TAPPED
+        }
         if (pinkClose != null) {
             Log.w(TAG, "panel UNKNOWN dengan tombol X pink (${pinkClose.first.toInt()},${pinkClose.second.toInt()}) → tap tutup")
             tap(pinkClose.first, pinkClose.second)

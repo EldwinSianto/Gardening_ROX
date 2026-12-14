@@ -10,6 +10,7 @@ import com.roxgarden.core.HudTopLeftReading
 import com.roxgarden.core.ScreenId
 import com.roxgarden.core.StaminaRules
 import com.roxgarden.core.UiScreenGraph
+import com.roxgarden.vision.RoxUiDetector
 
 /**
  * Otomasi pengecekan & pembakaran Odin's Blessing — subsistem terpisah (konstruksi murni
@@ -51,7 +52,8 @@ class OdinManager(
     private val isCaptchaActive: () -> Boolean,
     private val closePanels: suspend () -> Unit,
     private val markActivity: () -> Unit,
-    private val setFloatingPassThrough: (Boolean) -> Unit = {}
+    private val setFloatingPassThrough: (Boolean) -> Unit = {},
+    private val uiDetectorProvider: () -> RoxUiDetector? = { null }
 ) {
     companion object {
         private const val TAG = "OdinManager"
@@ -406,7 +408,8 @@ class OdinManager(
             captureRetry = { captureRetry() },
             tap = tap,
             ocrProvider = ocrProvider,
-            norm = { s -> norm(s) }
+            norm = { s -> norm(s) },
+            uiDetectorProvider = uiDetectorProvider
         )
     }
 

@@ -8,6 +8,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import com.roxgarden.core.ScreenId
 import com.roxgarden.core.UiScreenGraph
+import com.roxgarden.vision.RoxUiClass
+import com.roxgarden.vision.RoxUiDetector
 
 /**
  * Modul navigasi & papan misi Mission Board (Carnival), diekstrak dari [DailyMissionRunner].
@@ -36,7 +38,8 @@ internal class MissionBoardNavigator(
     private val abort: suspend (String) -> Boolean,
     private val collapseTopToolbarIfOpen: suspend () -> Unit,
     private val canonW: () -> Float,
-    private val canonH: () -> Float
+    private val canonH: () -> Float,
+    private val uiDetectorProvider: () -> RoxUiDetector? = { null }
 ) {
     companion object {
         private const val TAG = "DailyMission"
@@ -62,6 +65,27 @@ internal class MissionBoardNavigator(
         private const val CARNIVAL_FALLBACK_Y = 0.069f
         private const val CARNIVAL_TEXT_X_MIN = 0.55f
         private const val CARNIVAL_LABEL_TO_ICON_DY = 22f
+
+        // ROI cepat 2x untuk label "Carnival" di toolbar kanan-atas (jauh lebih murah dari
+        // OCR layar penuh saat template menyerah).
+        internal val CARNIVAL_TEXT_ROI = com.roxgarden.ocr.OcrRoiSpec(0.62f, 0.00f, 0.78f, 0.14f, scaleFactor = 2.0f, tag = "mb_carnival_icon")
+        private const val CARNIVAL_ICON_FALLBACK_Y = 0.052f
+
+        /**
+         * Putuskan apakah toolbar kanan-atas SUDAH ter-expansi (ikon Carnival + labelnya
+         * terlihat) atau masih terlipat. Murni JVM untuk unit test.
+         */
+        internal fun decideCarnivalToolbarAction(joinedHudLower: String): ToolbarAction {
+            val toolbarLabels = listOf(
+                "exchange center", "exchangecenter",
+                "academy handbook", "academyhandbook",
+                "carnival",
+                "kingdom pass", "kingdompass"
+            )
+            return if (UiScreenGraph.isTopToolbarExpandedOnHud(joinedHudLower) ||
+                toolbarLabels.any { it in joinedHudLower }
+            ) ToolbarAction.TAP_CARNIVAL_DIRECTLY else ToolbarAction.OPEN_TOOLBAR_THEN_TAP
+        }
 
         // Tombol buka/tutup toolbar kanan-atas (ikon poring biru di kiri minimap).
         // Terukur di device (1280×720): (1043,46). Kalau toolbar sedang terlipat, ikon
@@ -168,6 +192,8 @@ internal class MissionBoardNavigator(
     // Hasil openMissionBoardGoNow: GAGAL, LANGSUNG (di dalam kota), atau TERBANG (pakai Butterfly Wing).
     private enum class GoNowResult { FAILED, IN_TOWN, FLEW_BUTTERFLY }
 
+    internal enum class ToolbarAction { TAP_CARNIVAL_DIRECTLY, OPEN_TOOLBAR_THEN_TAP }
+
     internal data class BoardStatus(
         val panelOpen: Boolean,     // panel Carnival benar-benar terbuka
         val checkmark: Boolean,     // centang hijau terlihat
@@ -203,9 +229,57 @@ internal class MissionBoardNavigator(
      * dibayar ketika template menyerah.
      */
     private suspend fun findAndTapCarnival(tries: Int): Boolean {
+        // Jalur cepat YOLO (~20ms): kebal animasi warna balon, red dot, news ticker, dan latar terang.
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val screen = captureRetry()
+            if (screen != null) {
+                val sw = screen.width.toFloat(); val sh = screen.height.toFloat()
+                val frame = try { uiDet.detectFrame(screen) } finally { screen.recycle() }
+                val carnHit = frame.best(RoxUiClass.CARNIVAL_ICON, 0.45f)
+                if (carnHit != null) {
+                    val (tx, ty) = carnHit.centerPx(sw, sh)
+                    Log.d(TAG, "YOLO Carnival (conf=${"%.2f".format(carnHit.confidence)} ${frame.inferenceMs}ms) -> tap (${tx.toInt()},${ty.toInt()})")
+                    hud("🎪 Carnival (YOLO)")
+                    tap(tx, ty)
+                    return true
+                }
+                if (frame.toolbarExpanded(0.50f) == false) {
+                    Log.d(TAG, "YOLO: toolbar kanan-atas terlipat (${frame.inferenceMs}ms) -> langsung buka toolbar tanpa OCR penuh")
+                    return false
+                }
+            }
+        }
+
         if (tapTemplate("map_icons/carnival.png", "Carnival", CARNIVAL_RECT, tries, CARNIVAL_TEMPLATE_THRESHOLD)) return true
 
-        Log.d(TAG, "template Carnival gagal -> jaring pengaman: cari teks 'Carnival'")
+        Log.d(TAG, "template Carnival gagal -> coba ROI OCR 2x di pojok kanan-atas")
+        val ocr = ocrProvider()
+        if (ocr != null) {
+            val screen = captureRetry()
+            if (screen != null) {
+                try {
+                    val res = ocr.processRegion(screen, CARNIVAL_TEXT_ROI, includeAllConfidenceScores = true)
+                    for (i in res.texts.indices) {
+                        if (norm(res.texts[i]).contains("carnival")) {
+                            val b = res.boxes[i].boundingRect()
+                            val cx = (b.left + b.right) / 2f
+                            val cy = (b.top + b.bottom) / 2f
+                            val ty = (cy - CARNIVAL_LABEL_TO_ICON_DY).coerceAtLeast(12f)
+                            Log.d(TAG, "ROI OCR 'Carnival' di (${cx.toInt()},${cy.toInt()}) -> tap ikon (${cx.toInt()},${ty.toInt()})")
+                            hud("Carnival via teks")
+                            tap(cx, ty)
+                            return true
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    if (!screen.isRecycled) screen.recycle()
+                }
+            }
+        }
+
+        Log.d(TAG, "ROI OCR gagal -> jaring pengaman: cari teks 'Carnival'")
         val pos = findTextBox("carnival", 0f, CARNIVAL_TEXT_Y_MAX, CARNIVAL_TEXT_X_MIN)
         if (pos == null) return false
         // Yang ditekan IKONNYA, bukan labelnya. Menekan label belum tentu memicu apa pun -
@@ -219,8 +293,18 @@ internal class MissionBoardNavigator(
     }
 
     private suspend fun isCarnivalOpen(): Boolean {
-        val ocr = ocrProvider() ?: return false
         val screen = captureRetry() ?: return false
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val frame = uiDet.detectFrame(screen)
+            val mbCard = frame.best(RoxUiClass.MISSION_BOARD_CARD, 0.55f)
+            if (mbCard != null) {
+                Log.d(TAG, "YOLO: panel Carnival terbuka (mission_board_card conf=${"%.2f".format(mbCard.confidence)} ${frame.inferenceMs}ms)")
+                screen.recycle()
+                return true
+            }
+        }
+        val ocr = ocrProvider() ?: run { screen.recycle(); return false }
         val h = screen.height.toFloat()
         val joined = try {
             val res = ocr.processImage(screen, includeAllConfidenceScores = true)
@@ -236,8 +320,78 @@ internal class MissionBoardNavigator(
         return UiScreenGraph.identify(joined).screen == ScreenId.CARNIVAL
     }
 
+    /**
+     * Baca teks HUD (di atas garis chat) SEKALI: identifikasi layar + teks tergabung.
+     * Dipakai openCarnival() untuk memutuskan apakah toolbar kanan-atas sudah ter-expansi
+     * TANPA men-tap TOOLBAR_TOGGLE secara membabi buta (bug: toggle menutup toolbar yang
+     * sudah terbuka, membuat ikon Carnival tak terlihat).
+     */
+    private suspend fun readHudScreenText(): Pair<ScreenId, String> {
+        val ocr = ocrProvider() ?: return ScreenId.UNKNOWN to ""
+        val screen = captureRetry() ?: return ScreenId.UNKNOWN to ""
+        val h = screen.height.toFloat()
+        val joined = try {
+            val res = ocr.processImage(screen, includeAllConfidenceScores = true)
+            res.texts.indices.filter { i ->
+                val b = res.boxes[i].boundingRect()
+                (b.top + b.bottom) / 2f <= h * UiScreenGraph.CHAT_TOP_FRAC
+            }.joinToString(" ") { res.texts[it] }.lowercase()
+        } catch (_: Throwable) {
+            ""
+        } finally {
+            if (!screen.isRecycled) screen.recycle()
+        }
+        return UiScreenGraph.identify(joined).screen to joined
+    }
+
     private suspend fun openCarnival(): Boolean {
-        if (isCarnivalOpen()) return true
+        // Jalur cepat YOLO (~20ms): bedakan langsung panel sudah terbuka vs Carnival terlihat
+        // vs toolbar terlipat (tanpa mengorbankan 2x OCR layar penuh).
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val shot0 = captureRetry()
+            if (shot0 != null) {
+                val w0 = shot0.width.toFloat(); val h0 = shot0.height.toFloat()
+                val f0 = try { uiDet.detectFrame(shot0) } finally { shot0.recycle() }
+                if (f0.has(RoxUiClass.MISSION_BOARD_CARD, 0.55f)) return true
+                val carnHit = f0.best(RoxUiClass.CARNIVAL_ICON, 0.45f)
+                if (carnHit != null) {
+                    val (tx, ty) = carnHit.centerPx(w0, h0)
+                    Log.d(TAG, "openCarnival YOLO: tap Carnival (${tx.toInt()},${ty.toInt()}) conf=${"%.2f".format(carnHit.confidence)} (${f0.inferenceMs}ms)")
+                    hud("🎪 Carnival (YOLO)")
+                    tap(tx, ty)
+                    delay(D_NAV)
+                    if (isCarnivalOpen()) return true
+                } else {
+                    when (f0.toolbarExpanded(0.45f)) {
+                        false -> {
+                            val toggle = f0.best(RoxUiClass.TOOLBAR_TOGGLE_CLOSED, 0.45f)
+                            val (tx, ty) = toggle?.centerPx(w0, h0) ?: (TOOLBAR_TOGGLE_X * w0 to TOOLBAR_TOGGLE_Y * h0)
+                            Log.d(TAG, "openCarnival YOLO: toolbar terlipat -> buka toolbar (${tx.toInt()},${ty.toInt()})")
+                            hud("📂 buka toolbar menu")
+                            tap(tx, ty)
+                            delay(D_SETTLE)
+                            if (!findAndTapCarnival(1)) {
+                                tap(CARNIVAL_FALLBACK_X * w0, CARNIVAL_ICON_FALLBACK_Y * h0)
+                            }
+                            delay(D_NAV)
+                            if (isCarnivalOpen()) return true
+                        }
+                        true -> {
+                            Log.d(TAG, "openCarnival YOLO: toolbar terbuka -> tap Carnival terkalibrasi langsung")
+                            hud("🎪 tap Carnival (toolbar terbuka)")
+                            tap(CARNIVAL_FALLBACK_X * w0, CARNIVAL_ICON_FALLBACK_Y * h0)
+                            delay(D_NAV)
+                            if (isCarnivalOpen()) return true
+                        }
+                        null -> Unit // lanjut ke jalur OCR fallback di bawah
+                    }
+                }
+            }
+        }
+
+        val (screen0, _) = readHudScreenText()
+        if (screen0 == ScreenId.CARNIVAL) return true
         if (findAndTapCarnival(1)) {
             delay(D_NAV)
             if (isCarnivalOpen()) return true
@@ -245,15 +399,31 @@ internal class MissionBoardNavigator(
 
         // Toolbar kanan-atas bisa sedang terlipat (terukur di device: Carnival tersembunyi
         // di balik tombol poring biru (1043,46)). Buka lalu pastikan panel Carnival benar-benar terbuka.
-        Log.d(TAG, "Carnival belum terbuka -> coba buka toolbar kanan-atas")
-        hud("📂 buka toolbar menu")
+        Log.d(TAG, "Carnival belum terbuka -> cek status toolbar kanan-atas")
+        val (scr, hudJoined) = readHudScreenText()
+        if (scr == ScreenId.CARNIVAL) return true
+
         val s = captureRetry()
         val w = s?.width?.toFloat() ?: canonW()
         val h = s?.height?.toFloat() ?: canonH()
         s?.recycle()
+
+        if (decideCarnivalToolbarAction(hudJoined) == ToolbarAction.TAP_CARNIVAL_DIRECTLY) {
+            // Toolbar SUDAH ter-expansi: JANGAN tap TOOLBAR_TOGGLE (itu justru MENUTUP-
+            // NYA). Tap ikon Carnival terkalibrasi langsung.
+            Log.d(TAG, "toolbar kanan-atas sudah terbuka -> tap ikon Carnival langsung")
+            hud("🎪 tap Carnival (toolbar terbuka)")
+            tap(CARNIVAL_FALLBACK_X * w, CARNIVAL_ICON_FALLBACK_Y * h)
+            delay(D_NAV)
+            if (isCarnivalOpen()) return true
+            // Kalau masih belum terbuka (toolbar sebenarnya terlipat / tap meleset),
+            // coba sekali lagi lewat tombol toggle toolbar.
+            Log.d(TAG, "tap langsung gagal -> coba buka toolbar kanan-atas")
+        }
+        Log.d(TAG, "toolbar terlipat -> buka toolbar kanan-atas")
+        hud("📂 buka toolbar menu")
         tap(TOOLBAR_TOGGLE_X * w, TOOLBAR_TOGGLE_Y * h)
         delay(D_SETTLE)
-
         if (!findAndTapCarnival(1)) {
             Log.d(TAG, "Carnival fallback koordinat terkalibrasi (${(CARNIVAL_FALLBACK_X * w).toInt()},${(CARNIVAL_FALLBACK_Y * h).toInt()})")
             tap(CARNIVAL_FALLBACK_X * w, CARNIVAL_FALLBACK_Y * h)
@@ -265,6 +435,21 @@ internal class MissionBoardNavigator(
     }
 
     private suspend fun tapMissionBoardIcon(tries: Int): Boolean {
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val screen = captureStable()
+            if (screen != null) {
+                val sw = screen.width.toFloat(); val sh = screen.height.toFloat()
+                val frame = try { uiDet.detectFrame(screen) } finally { screen.recycle() }
+                val card = frame.best(RoxUiClass.MISSION_BOARD_CARD, 0.45f)
+                if (card != null) {
+                    val (tx, ty) = card.centerPx(sw, sh)
+                    Log.d(TAG, "YOLO Mission Board card (conf=${"%.2f".format(card.confidence)} ${frame.inferenceMs}ms) -> tap (${tx.toInt()},${ty.toInt()})")
+                    tap(tx, ty)
+                    return true
+                }
+            }
+        }
         if (tapTemplate("map_icons/mission_board.png", "Mission Board",
                 MISSION_BOARD_RECT, tries, MISSION_BOARD_THRESHOLD)) return true
         // Jaring pengaman OCR: cari label "Mission Board" di dalam panel Carnival lalu tap ikon di atasnya.
@@ -542,12 +727,16 @@ internal class MissionBoardNavigator(
         val screen = captureStable() ?: return BoardStatus(false, false, null)
         val w = screen.width.toFloat(); val h = screen.height.toFloat()
 
+        val uiFrame = uiDetectorProvider()?.detectFrame(screen)
+        val yoloPanelOpen = uiFrame?.has(RoxUiClass.MISSION_BOARD_CARD, 0.50f) == true
+        val yoloCheck = yoloPanelOpen && (uiFrame?.bestInRect(RoxUiClass.MISSION_DONE_CHECK, MB_DONE_RECT, 0.50f) != null)
+
         val tmpl = getTemplate("map_icons/mission_board_done.png")
         val check = if (tmpl == null) null else withContext(Dispatchers.Default) {
             findTemplate(screen, tmpl, MB_DONE_RECT, MB_DONE_THRESHOLD)
         }
 
-        var panelOpen = false
+        var panelOpen = yoloPanelOpen
         var counter: String? = null
         val ocr = ocrProvider()
         if (ocr != null) {
@@ -572,7 +761,7 @@ internal class MissionBoardNavigator(
             }
         }
         screen.recycle()
-        return BoardStatus(panelOpen, check != null, counter)
+        return BoardStatus(panelOpen, check != null || yoloCheck, counter)
     }
 
     suspend fun dailyMissionsDone(): Boolean {

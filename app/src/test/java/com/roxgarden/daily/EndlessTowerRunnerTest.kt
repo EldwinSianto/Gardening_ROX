@@ -408,4 +408,41 @@ class EndlessTowerRunnerTest {
         assertFalse(EndlessTowerRunner.isRealRoomProgress(EtRoomType.NORMAL_MOB, EtRoomType.UNKNOWN))
         assertFalse(EndlessTowerRunner.isRealRoomProgress(EtRoomType.UNKNOWN, EtRoomType.NORMAL_MOB))
     }
+
+    @Test
+    fun shouldFallbackToFullFrame_staysFastForNormalRoomsAndFallsBackForModalsOrEmptyHp() {
+        // Ruangan normal di dalam tower dengan HP sehat -> cukup ROI cepat (tanpa full-frame!)
+        assertFalse(EndlessTowerRunner.shouldFallbackToFullFrame(true, EtRoomType.NORMAL_MOB, hpBarEmpty = false))
+        assertFalse(EndlessTowerRunner.shouldFallbackToFullFrame(true, EtRoomType.BOSS_ACTIVE, hpBarEmpty = false))
+        assertFalse(EndlessTowerRunner.shouldFallbackToFullFrame(true, EtRoomType.BOSS_PORTAL, hpBarEmpty = false))
+        assertFalse(EndlessTowerRunner.shouldFallbackToFullFrame(true, EtRoomType.CHOICE_TOTEM, hpBarEmpty = false))
+        assertFalse(EndlessTowerRunner.shouldFallbackToFullFrame(true, EtRoomType.CHOICE_CHEST, hpBarEmpty = false))
+        assertFalse(EndlessTowerRunner.shouldFallbackToFullFrame(true, EtRoomType.REST_SHOP_FLOOR, hpBarEmpty = false))
+
+        // Blessing modal -> wajib fallback full-frame agar 3 baris pilihan Blessing terbaca penuh
+        assertTrue(EndlessTowerRunner.shouldFallbackToFullFrame(true, EtRoomType.BLESSING_MODAL, hpBarEmpty = false))
+        // HP kosong -> wajib fallback full-frame agar dialog Death/Revive langsung tertangkap
+        assertTrue(EndlessTowerRunner.shouldFallbackToFullFrame(true, EtRoomType.BOSS_ACTIVE, hpBarEmpty = true))
+        // UNKNOWN atau di luar tower -> wajib fallback full-frame
+        assertTrue(EndlessTowerRunner.shouldFallbackToFullFrame(true, EtRoomType.UNKNOWN, hpBarEmpty = false))
+        assertTrue(EndlessTowerRunner.shouldFallbackToFullFrame(false, EtRoomType.NORMAL_MOB, hpBarEmpty = false))
+    }
+
+    @Test
+    fun etHudRois_coverHeaderObjectiveAndBossWithUpscaleAndNoNoiseOverlap() {
+        val byTag = EndlessTowerRunner.ET_HUD_ROIS.associateBy { it.tag }
+        assertEquals(3, byTag.size)
+        assertTrue(byTag.getValue("et_header").scaleFactor >= 2.0f)
+        assertTrue(byTag.getValue("et_objective").scaleFactor >= 1.5f)
+        assertTrue(byTag.containsKey("et_boss_hp"))
+    }
+
+    @Test
+    fun resolveMonotonicFloor_blocksTruncatedFloorRegressionLike121To2() {
+        assertEquals(121, EndlessTowerRunner.resolveMonotonicFloor(121, 0))
+        assertEquals(121, EndlessTowerRunner.resolveMonotonicFloor(2, 121))
+        assertEquals(121, EndlessTowerRunner.resolveMonotonicFloor(12, 121))
+        assertEquals(121, EndlessTowerRunner.resolveMonotonicFloor(null, 121))
+        assertEquals(122, EndlessTowerRunner.resolveMonotonicFloor(122, 121))
+    }
 }

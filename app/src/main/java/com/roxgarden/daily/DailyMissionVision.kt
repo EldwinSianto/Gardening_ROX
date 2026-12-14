@@ -7,6 +7,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import com.roxgarden.core.UiScreenGraph
+import com.roxgarden.vision.RoxUiClass
+import com.roxgarden.vision.RoxUiDetector
 
 /**
  * Lapisan vision/capture/template/OCR/modal-tap dari DailyMissionRunner — DIPINDAHKAN
@@ -22,7 +24,8 @@ internal class DailyMissionVision(
     private val ocrProvider: () -> OcrProcessor?,
     private val loadAsset: (String) -> Bitmap?,
     private val hud: (String) -> Unit,
-    private val markRegion: (FloatArray) -> Unit
+    private val markRegion: (FloatArray) -> Unit,
+    private val uiDetectorProvider: () -> RoxUiDetector? = { null }
 ) {
     companion object {
         private const val TAG = "DailyMission"
@@ -544,14 +547,18 @@ internal class DailyMissionVision(
         repeat(AUTO_FIGHT_OFF_TRIES) { attempt ->
             val screen = captureRetry() ?: return
             val w = screen.width.toFloat(); val h = screen.height.toFloat()
-            val ratio = autoFightCyanRatio(screen)
+            val uiFrame = uiDetectorProvider()?.detectFrame(screen)
+            val yoloOn = uiFrame?.autoFightOn(0.50f)
+            val ratio = if (yoloOn == null) autoFightCyanRatio(screen) else 0f
             screen.recycle()
-            if (ratio < AUTO_FIGHT_CYAN_RATIO) {
-                Log.d(TAG, "auto-fight sudah mati (cyan=${"%.2f".format(ratio)})")
+            val isOn = yoloOn ?: (ratio >= AUTO_FIGHT_CYAN_RATIO)
+            if (!isOn) {
+                Log.d(TAG, if (yoloOn != null) "auto-fight sudah mati (YOLO ${uiFrame.inferenceMs}ms)" else "auto-fight sudah mati (cyan=${"%.2f".format(ratio)})")
                 return
             }
-            val tx = AUTO_FIGHT_X * w; val ty = AUTO_FIGHT_Y * h
-            Log.d(TAG, "auto-fight aktif (cyan=${"%.2f".format(ratio)}) -> matikan (ke-${attempt + 1}/$AUTO_FIGHT_OFF_TRIES)")
+            val onBtn = uiFrame?.best(RoxUiClass.AUTO_FIGHT_ON, 0.50f)
+            val (tx, ty) = onBtn?.centerPx(w, h) ?: (AUTO_FIGHT_X * w to AUTO_FIGHT_Y * h)
+            Log.d(TAG, "auto-fight aktif (${if (yoloOn != null) "YOLO" else "cyan=${"%.2f".format(ratio)}"}) -> matikan (ke-${attempt + 1}/$AUTO_FIGHT_OFF_TRIES)")
             hud("⚔ matikan auto-fight")
             tap(tx, ty)
             delay(900)

@@ -2,6 +2,8 @@ package com.roxgarden.daily
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.roxgarden.vision.RoxUiClass
+import com.roxgarden.vision.RoxUiDetector
 import kotlinx.coroutines.delay
 
 /**
@@ -16,7 +18,8 @@ internal class AutoFightController(
     private val captureRetry: suspend () -> Bitmap?,
     private val tap: (Float, Float) -> Unit,
     private val ocrProvider: () -> com.roxgarden.ocr.OcrProcessor?,
-    private val norm: (String) -> String
+    private val norm: (String) -> String,
+    private val uiDetectorProvider: () -> RoxUiDetector? = { null }
 ) {
     internal sealed class PostToggleAction {
         object AlreadyOn : PostToggleAction()
@@ -139,18 +142,22 @@ internal class AutoFightController(
         repeat(3) { attempt ->
             val screen = captureRetry() ?: return
             val w = screen.width.toFloat(); val h = screen.height.toFloat()
-            val ratio = autoFightCyanRatio(screen)
-            val isOn = ratio >= AUTO_FIGHT_CYAN_RATIO
+            val uiFrame = uiDetectorProvider()?.detectFrame(screen)
+            val yoloOn = uiFrame?.autoFightOn(0.50f)
+            val ratio = if (yoloOn == null) autoFightCyanRatio(screen) else 0f
+            val isOn = yoloOn ?: (ratio >= AUTO_FIGHT_CYAN_RATIO)
+            val autoBtn = uiFrame?.best(if (isOn) RoxUiClass.AUTO_FIGHT_ON else RoxUiClass.AUTO_FIGHT_OFF, 0.50f)
+            val (btnX, btnY) = autoBtn?.centerPx(w, h) ?: (AUTO_FIGHT_X * w to AUTO_FIGHT_Y * h)
             if (!wantOn) {
                 screen.recycle()
                 if (!isOn) return
                 Log.d(TAG, "auto-fight MATIKAN (ke-${attempt + 1}/3)")
-                tap(AUTO_FIGHT_X * w, AUTO_FIGHT_Y * h)
+                tap(btnX, btnY)
                 delay(1100)
                 return@repeat
             }
 
-            Log.d(TAG, "auto-fight check (ke-${attempt + 1}/3): ratio=${"%.2f".format(ratio)} isOn=$isOn wantOn=true")
+            Log.d(TAG, "auto-fight check (ke-${attempt + 1}/3): ${if (yoloOn != null) "yolo=$yoloOn" else "ratio=${"%.2f".format(ratio)}"} isOn=$isOn wantOn=true")
             if (isOn) {
                 screen.recycle()
                 return
@@ -163,12 +170,13 @@ internal class AutoFightController(
 
             if (popupY == null) {
                 Log.d(TAG, "auto-fight NYALAKAN: buka popup auto-attack (ke-${attempt + 1}/3)")
-                tap(AUTO_FIGHT_X * w, AUTO_FIGHT_Y * h)
+                tap(btnX, btnY)
                 delay(1100)
                 val popupScreen = captureRetry()
                 val action = if (popupScreen != null) {
                     try {
-                        val afterRatio = autoFightCyanRatio(popupScreen)
+                        val afterYolo = uiDetectorProvider()?.detectFrame(popupScreen)?.autoFightOn(0.50f)
+                        val afterRatio = if (afterYolo == true) 1.0f else autoFightCyanRatio(popupScreen)
                         val foundY = if (afterRatio >= AUTO_FIGHT_CYAN_RATIO) null else findAutoAttackAllMonstersY(popupScreen)
                         resolvePostToggleAction(foundY, afterRatio)
                     } finally {

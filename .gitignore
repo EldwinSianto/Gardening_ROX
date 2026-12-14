@@ -38,3 +38,23 @@ et_vision/runs/
 et_vision/models/
 et_vision/*.pt
 et_vision/*.onnx
+
+# ── rox_ocr_train: crop mentah dari emulator & checkpoint fine-tuning ──
+rox_ocr_train/crops/
+rox_ocr_train/output/
+rox_ocr_train/pretrain/
+rox_ocr_train/inference/
+rox_ocr_train/*.onnx
+rox_ocr_train/*.log
+
+# ── rox_ui_vision: dataset gambar, runs training & checkpoint besar ──
+rox_ui_vision/dataset/
+rox_ui_vision/runs/
+rox_ui_vision/raw_pool/
+rox_ui_vision/*.pt
+rox_ui_vision/*.onnx
+
+# ── Python bytecode ───────────────────────────────────────────────────
+__pycache__/
+*.pyc
+

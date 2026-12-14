@@ -115,4 +115,32 @@ class MissionBoardNavigatorTest {
         val status = MissionBoardNavigator.BoardStatus(panelOpen = true, checkmark = false, counter = "7/10")
         assertEquals(3, MissionBoardNavigator.computeMissionsRemaining(status, fallback = 5))
     }
+
+    // ---- decideCarnivalToolbarAction ----
+
+    @Test
+    fun decideCarnivalToolbarAction_toolbarLabelsReturnTapDirectly() {
+        assertEquals(
+            MissionBoardNavigator.ToolbarAction.TAP_CARNIVAL_DIRECTLY,
+            MissionBoardNavigator.decideCarnivalToolbarAction("mvp top up kingdom pass")
+        )
+        assertEquals(
+            MissionBoardNavigator.ToolbarAction.TAP_CARNIVAL_DIRECTLY,
+            MissionBoardNavigator.decideCarnivalToolbarAction("exchange center season")
+        )
+    }
+
+    @Test
+    fun decideCarnivalToolbarAction_noToolbarLabelsReturnOpenThenTap() {
+        assertEquals(
+            MissionBoardNavigator.ToolbarAction.OPEN_TOOLBAR_THEN_TAP,
+            MissionBoardNavigator.decideCarnivalToolbarAction("rachel ch 1 quest party")
+        )
+        // Kata "season" sendirian di banner berita world news TIDAK boleh dianggap
+        // toolbar terbuka (toolbar bisa sedang terlipat).
+        assertEquals(
+            MissionBoardNavigator.ToolbarAction.OPEN_TOOLBAR_THEN_TAP,
+            MissionBoardNavigator.decideCarnivalToolbarAction("world news: new season event begins")
+        )
+    }
 }

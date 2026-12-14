@@ -2,6 +2,8 @@ package com.roxgarden.daily
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.roxgarden.vision.RoxUiClass
+import com.roxgarden.vision.RoxUiDetector
 import kotlinx.coroutines.delay
 
 /**
@@ -22,7 +24,8 @@ internal class QuestTrackerScanner(
     private val norm: (String) -> String,
     private val awaitFlyWing: suspend () -> Boolean,
     private val tapFlyWingNow: suspend () -> Boolean,
-    private val flyWingTapped: (Boolean) -> Unit
+    private val flyWingTapped: (Boolean) -> Unit,
+    private val uiDetectorProvider: () -> RoxUiDetector? = { null }
 ) {
     companion object {
         private const val TAG = "DailyMission"
@@ -56,6 +59,12 @@ internal class QuestTrackerScanner(
         // alih. Menyaring terlalu banyak berarti misi papan yang sah TIDAK PERNAH dikerjakan
         // dan tidak ada yang memberi tahu. Kalau ragu, JANGAN saring.
         private val SKIP_QUEST_KEYWORDS = listOf("mysterious")
+
+        // Tab "Quest" vertikal di tepi kiri layar (1280x720 kanonik). Kalau tracker sedang
+        // menampilkan tab non-quest (mis. Party), tidak ada satu pun penanda quest yang
+        // terbaca — di situ tab ini di-tap untuk kembali ke daftar quest.
+        private const val QUEST_TAB_X = 0.018f
+        private const val QUEST_TAB_Y = 0.345f
 
         private const val TRACKER_SCROLL_HARD_CAP = 40
         // Pengaman jumlah entry yang boleh dicoba dalam satu penyisiran. Sekarang tiap tap
@@ -129,6 +138,24 @@ internal class QuestTrackerScanner(
         /** Deteksi tag [Daily] (fungsi murni dari filter readTracker). */
         internal fun isDailyTag(text: String): Boolean = normText(text).contains("daily")
 
+        private val QUEST_MARKERS = listOf(
+            "daily", "main", "side", "favor", "tutorial", "target", "talk", "kill",
+            "collect", "obtain", "handover", "deliver", "distance", "quest",
+            "explore", "gather", "check", "search", "defeat", "npc"
+        )
+
+        /**
+         * True jika teks tracker TIDAK berisi satu pun penanda quest — artinya tracker
+         * sedang menampilkan tab non-quest (mis. Party: "TobatGaes", "145"). Murni JVM.
+         */
+        internal fun looksLikeNonQuestTab(rawTexts: List<String>): Boolean {
+            if (rawTexts.isEmpty()) return false
+            return rawTexts.none { raw ->
+                val n = normText(raw)
+                QUEST_MARKERS.any { it in n }
+            }
+        }
+
         // norm() tanpa dependensi instance — DailyMissionVision.norm adalah fungsi murni
         // (lowercase + filter isLetterOrDigit), jadi hasil identik dengan lambda yang
         // diteruskan DailyMissionRunner.
@@ -168,11 +195,16 @@ internal class QuestTrackerScanner(
      * Baca pita quest tracker SEKALI. Selain titik entry [Daily], kembalikan juga sidik teks
      * seluruh pita — dipakai untuk mendeteksi daftar sudah mentok tanpa capture tambahan.
      */
+    // Ukuran layar terakhir yang dibaca — dipakai men-tap tab Quest vertikal di tepi kiri.
+    @Volatile private var lastScreenW = 1280f
+    @Volatile private var lastScreenH = 720f
+
     suspend fun readTracker(): TrackerRead {
         val empty = TrackerRead(emptyList(), "", "", emptyList())
         val ocr = ocrProvider() ?: return empty
         val screen = captureStable(1800L) ?: return empty
         val w = screen.width.toFloat(); val h = screen.height.toFloat()
+        lastScreenW = w; lastScreenH = h
         val res = try {
             ocr.processImage(screen, includeAllConfidenceScores = true)
         } catch (t: Throwable) {
@@ -249,6 +281,27 @@ internal class QuestTrackerScanner(
     suspend fun selectMissionBoardQuest(): Boolean {
         lastScanDailySeen = 0
         flyWingTapped(false)
+        var switchedToQuestTab = false
+        // Jalur cepat YOLO (~20ms): jika tab Quest terlihat NON-AKTIF (mis. sedang di tab Party),
+        // langsung klik tab Quest SEBELUM scroll & OCR tracker.
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val probe = captureStable(800L)
+            if (probe != null) {
+                val w = probe.width.toFloat(); val h = probe.height.toFloat()
+                lastScreenW = w; lastScreenH = h
+                val frame = try { uiDet.detectFrame(probe) } finally { probe.recycle() }
+                if (frame.isQuestTabActive(0.50f) == false) {
+                    val tabBtn = frame.best(RoxUiClass.QUEST_TAB_INACTIVE, 0.50f)
+                    val tx = (tabBtn?.cxFrac ?: QUEST_TAB_X) * w
+                    val ty = (tabBtn?.cyFrac ?: QUEST_TAB_Y) * h
+                    switchedToQuestTab = true
+                    Log.d(TAG, "YOLO: tab Quest non-aktif (conf=${"%.2f".format(tabBtn?.confidence ?: 0f)} ${frame.inferenceMs}ms) -> tap tab Quest (${tx.toInt()},${ty.toInt()})")
+                    tap(tx, ty)
+                    delay(700)
+                }
+            }
+        }
         scrollTrackerToTop()
         // Dua daftar "sudah dicoba" dengan umur berbeda, sesuai keandalan kuncinya:
         // teks bertahan sepanjang penyisiran, posisi hanya sampai gulungan berikutnya.
@@ -262,6 +315,19 @@ internal class QuestTrackerScanner(
             lastScanDailySeen += t.dailyEntries.size
             Log.d(TAG, "tracker: ${t.dailyEntries.size} entry [Daily] terlihat (scroll $scroll) " +
                 "| baca: ${t.rawTexts.joinToString(" | ")}")
+
+            // Tracker sedang menampilkan tab non-quest (mis. Party): tidak ada penanda quest
+            // sama sekali. Tap tab "Quest" vertikal di tepi kiri SEKALI, lalu baca ulang.
+            if (scroll == 0 && !switchedToQuestTab && t.dailyEntries.isEmpty() &&
+                looksLikeNonQuestTab(t.rawTexts)
+            ) {
+                switchedToQuestTab = true
+                Log.d(TAG, "tracker bukan tab Quest -> tap tab Quest di (${(QUEST_TAB_X * lastScreenW).toInt()},${(QUEST_TAB_Y * lastScreenH).toInt()})")
+                tap(QUEST_TAB_X * lastScreenW, QUEST_TAB_Y * lastScreenH)
+                delay(700)
+                scrollTrackerToTop()
+                continue
+            }
 
             // SATU tap per pembacaan, lalu BACA ULANG.
             //

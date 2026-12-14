@@ -7,6 +7,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import com.roxgarden.core.UiScreenGraph
+import com.roxgarden.vision.RoxUiClass
+import com.roxgarden.vision.RoxUiDetector
+import com.roxgarden.vision.RoxUiFrameResult
 
 /**
  * Otomasi misi harian Mission Board (Carnival) — subsistem KEDUA di samping gardening.
@@ -35,7 +38,8 @@ class DailyMissionRunner(
     private val markActivity: () -> Unit,
     // Beri tahu overlay debug region mana yang SEDANG dicari. Default kosong supaya fitur
     // ini tetap bisa dikonstruksi tanpa overlay sama sekali.
-    private val markRegion: (FloatArray) -> Unit = {}
+    private val markRegion: (FloatArray) -> Unit = {},
+    private val uiDetectorProvider: () -> RoxUiDetector? = { null }
 ) {
     companion object {
         private const val TAG = "DailyMission"
@@ -399,7 +403,7 @@ class DailyMissionRunner(
     // adanya, tanpa perubahan algoritma/koordinat/threshold/log). Delegate di bawah
     // menjaga SEMUA pemanggil di file ini tetap tanpa perubahan.
     private val vision: DailyMissionVision by lazy {
-        DailyMissionVision(capture, tap, swipe, ocrProvider, loadAsset, hud, markRegion)
+        DailyMissionVision(capture, tap, swipe, ocrProvider, loadAsset, hud, markRegion, uiDetectorProvider)
     }
 
     private fun getTemplate(path: String): Bitmap? = vision.getTemplate(path)
@@ -478,7 +482,8 @@ class DailyMissionRunner(
                 findTemplate(screen, tmpl, rectFrac, threshold)
             },
             setCanonDims = { w, h -> vision.lastW = w; vision.lastH = h },
-            norm = { s -> norm(s) }
+            norm = { s -> norm(s) },
+            uiDetectorProvider = uiDetectorProvider
         )
     }
 
@@ -530,7 +535,8 @@ class DailyMissionRunner(
             norm = { s -> norm(s) },
             awaitFlyWing = { awaitFlyWing() },
             tapFlyWingNow = { tapFlyWingNow() },
-            flyWingTapped = { v -> flyWing.flyWingTapped = v }
+            flyWingTapped = { v -> flyWing.flyWingTapped = v },
+            uiDetectorProvider = uiDetectorProvider
         )
     }
 
@@ -635,14 +641,17 @@ class DailyMissionRunner(
                     Log.d(TAG, "captcha terdeteksi saat menunggu Submit")
                     continue
                 }
+                // Jalankan YOLO 1x pada frame yang sama (~20ms) untuk Auto-Fight, Fly Wing, dan Interact Hand.
+                val uiFrame = uiDetectorProvider()?.detectFrame(shot)
                 // Catat status tombol auto-fight setelah dipastikan shot masih milik kita.
-                st.lastAutoFightOn = autoFightCyanRatio(shot) >= DailyMissionVision.AUTO_FIGHT_CYAN_RATIO
+                st.lastAutoFightOn = uiFrame?.autoFightOn(0.50f)
+                    ?: (autoFightCyanRatio(shot) >= DailyMissionVision.AUTO_FIGHT_CYAN_RATIO)
 
                 // 2. FLY WING DI TENGAH MISI (dicek langsung di frame yang sama, 0ms capture).
-                if (tryTapMidMissionFlyWing(shot, st)) continue
+                if (tryTapMidMissionFlyWing(shot, st, uiFrame)) continue
 
-                // 3. TOMBOL INTERAKSI (template ikon tangan, dicek langsung di frame yang sama).
-                if (tryTapInteractHand(shot, st)) continue
+                // 3. TOMBOL INTERAKSI (template ikon tangan + YOLO interact_hand, dicek langsung di frame yang sama).
+                if (tryTapInteractHand(shot, st, uiFrame)) continue
 
                 // 4. OCR tunggal di frame yang sama: Submit / Hand Over / Skip / Interact verb / Pathfinding.
                 when (tryHandleSubmitOcr(shot, st, missionNo)) {
@@ -668,13 +677,18 @@ class DailyMissionRunner(
     }
 
     // 2. Fly Wing di tengah misi. True = aksi dilakukan, pemanggil lanjut ke iterasi berikutnya.
-    private suspend fun tryTapMidMissionFlyWing(shot: Bitmap, st: SubmitWaitState): Boolean {
+    private suspend fun tryTapMidMissionFlyWing(
+        shot: Bitmap,
+        st: SubmitWaitState,
+        uiFrame: RoxUiFrameResult? = null
+    ): Boolean {
         val flyTmpl = getTemplate("map_icons/fly_wing.png")
-        val flyPos = if (flyTmpl == null) null else withContext(Dispatchers.Default) {
+        val tmplPos = if (flyTmpl == null) null else withContext(Dispatchers.Default) {
             findTemplate(shot, flyTmpl, FLY_WING_RECT, FLY_WING_THRESHOLD)
         }
-        if (flyPos == null) return false
-        Log.d(TAG, "Fly Wing di tengah misi -> tap Use (${flyWing.flyUseX.toInt()},${flyWing.flyUseY.toInt()})")
+        val yoloFly = if (tmplPos == null) uiFrame?.best(RoxUiClass.FLY_WING_POPUP, 0.55f) else null
+        if (tmplPos == null && yoloFly == null) return false
+        Log.d(TAG, "Fly Wing di tengah misi (${if (tmplPos != null) "template" else "YOLO conf=${"%.2f".format(yoloFly!!.confidence)}"}) -> tap Use (${flyWing.flyUseX.toInt()},${flyWing.flyUseY.toInt()})")
         hud("🪽 terbang ke titik berikutnya")
         tap(flyWing.flyUseX, flyWing.flyUseY)
         st.lastAction = System.currentTimeMillis()
@@ -693,13 +707,22 @@ class DailyMissionRunner(
         return true
     }
 
-    // 3. Tombol interaksi (template ikon tangan). True = aksi dilakukan, pemanggil lanjut.
-    private suspend fun tryTapInteractHand(shot: Bitmap, st: SubmitWaitState): Boolean {
+    // 3. Tombol interaksi (template ikon tangan + YOLO interact_hand). True = aksi dilakukan, pemanggil lanjut.
+    private suspend fun tryTapInteractHand(
+        shot: Bitmap,
+        st: SubmitWaitState,
+        uiFrame: RoxUiFrameResult? = null
+    ): Boolean {
         val handTmpl = getTemplate("map_icons/interact_hand.png")
-        val btn = if (handTmpl == null) null else withContext(Dispatchers.Default) {
+        val tmplBtn = if (handTmpl == null) null else withContext(Dispatchers.Default) {
             findTemplate(shot, handTmpl, INTERACT_HAND_RECT, INTERACT_HAND_THRESHOLD)
         }
-        if (btn == null) return false
+        val yoloBtn = if (tmplBtn == null) {
+            uiFrame?.best(RoxUiClass.INTERACT_HAND, 0.55f)?.centerPx(shot.width.toFloat(), shot.height.toFloat())
+        } else {
+            null
+        }
+        val btn = tmplBtn ?: yoloBtn ?: return false
         interactRepeats++
         if (interactRepeats > INTERACT_MAX_REPEAT) {
             if (interactRepeats == INTERACT_MAX_REPEAT + 1) {
@@ -1034,7 +1057,8 @@ class DailyMissionRunner(
             abort = { reason -> abort(reason) },
             collapseTopToolbarIfOpen = { collapseTopToolbarIfOpen() },
             canonW = { canonW() },
-            canonH = { canonH() }
+            canonH = { canonH() },
+            uiDetectorProvider = uiDetectorProvider
         )
     }
 
@@ -1094,10 +1118,31 @@ class DailyMissionRunner(
      * agar tidak menutupi tombol/orb Gardening saat kembali ke kebun.
      */
     private suspend fun collapseTopToolbarIfOpen() {
-        val ocr = ocrProvider() ?: return
         val screen = captureRetry() ?: return
         val w = screen.width.toFloat()
         val h = screen.height.toFloat()
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val frame = uiDet.detectFrame(screen)
+            when (frame.toolbarExpanded(0.45f)) {
+                false -> {
+                    screen.recycle()
+                    return
+                }
+                true -> {
+                    val toggle = frame.best(RoxUiClass.TOOLBAR_TOGGLE_OPEN, 0.45f)
+                    val (tx, ty) = toggle?.centerPx(w, h)
+                        ?: (w * UiScreenGraph.TOP_TOOLBAR_TOGGLE_FX to h * UiScreenGraph.TOP_TOOLBAR_TOGGLE_FY)
+                    screen.recycle()
+                    Log.d(TAG, "Toolbar kanan atas masih terbuka pasca daily (YOLO ${frame.inferenceMs}ms) → tap toggle untuk melipat")
+                    tap(tx, ty)
+                    delay(800)
+                    return
+                }
+                null -> Unit
+            }
+        }
+        val ocr = ocrProvider() ?: run { screen.recycle(); return }
         val joined = try {
             val res = ocr.processImage(screen, includeAllConfidenceScores = true)
             res.texts.indices.filter { i ->

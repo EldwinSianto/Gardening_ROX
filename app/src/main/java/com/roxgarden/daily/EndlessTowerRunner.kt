@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.util.Log
 import com.roxgarden.ocr.OcrProcessor
+import com.roxgarden.ocr.OcrResult
+import com.roxgarden.ocr.OcrRoiSpec
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -191,6 +193,62 @@ class EndlessTowerRunner(
         private val FLOOR_REGEX = Regex("""(?:fl[o0a]{1,2}r?|fi[o0]{2}r|foor)\s*(\d{1,3})""", RegexOption.IGNORE_CASE)
         private val PURE_INT_REGEX = Regex("""^\d{1,4}$""")
 
+        /**
+         * 3 ROI HUD Endless Tower yang diproses cepat tiap tick utama (tanpa noise tombol/skill/combat):
+         * - `et_header`: banner kanan-atas `"Endless Tower | Floor 124"` di-upscale 2.0x (~28px)
+         * - `et_objective`: panel objective kanan + koin biru di-upscale 1.6x (menghindari Leave/Backpack)
+         * - `et_boss_hp`: bar HP Boss tengah-atas (`100%`, `x30`, menghindari ikon buff Odin/Vali)
+         * Modal `Blessing of God` menutup `et_objective` sehingga otomatis jatuh ke `UNKNOWN` -> fallback full-frame!
+         */
+        internal val ET_HUD_ROIS: List<OcrRoiSpec> = listOf(
+            OcrRoiSpec(0.83f, 0.00f, 1.00f, 0.075f, scaleFactor = 2.0f, tag = "et_header"),
+            OcrRoiSpec(0.635f, 0.28f, 0.865f, 0.45f, scaleFactor = 1.6f, tag = "et_objective"),
+            OcrRoiSpec(0.40f, 0.04f, 0.68f, 0.15f, scaleFactor = 1.0f, tag = "et_boss_hp")
+        )
+
+        /**
+         * Tentukan apakah pembacaan ROI cepat perlu dilengkapi fallback full-frame pada bitmap yang sama
+         * (mis. saat di luar tower, modal Blessing 3 baris, dialog Death, atau HP kosong/kritis).
+         */
+        internal fun shouldFallbackToFullFrame(
+            inTower: Boolean,
+            roomType: EtRoomType,
+            hpBarEmpty: Boolean
+        ): Boolean =
+            !inTower ||
+                roomType == EtRoomType.UNKNOWN ||
+                roomType == EtRoomType.BLESSING_MODAL ||
+                roomType == EtRoomType.DEATH_DIALOG ||
+                hpBarEmpty
+
+        /**
+         * Cek cepat (<1ms) apakah bar HP hijau kiri-atas (`x: 0.115..0.225, y: 0.052..0.076`) kosong/mati.
+         * Area y sengaja dimulai >= 0.052 agar ikon Wi-Fi/ping hijau (`y < 0.045`) tidak ikut terhitung.
+         */
+        internal fun isHpBarDepleted(bmp: Bitmap): Boolean {
+            val w = bmp.width
+            val h = bmp.height
+            if (w < 64 || h < 64) return false
+            val x0 = (w * 0.115f).toInt().coerceIn(0, w - 1)
+            val x1 = (w * 0.225f).toInt().coerceIn(x0 + 1, w)
+            val y0 = (h * 0.052f).toInt().coerceIn(0, h - 1)
+            val y1 = (h * 0.076f).toInt().coerceIn(y0 + 1, h)
+            var greenCnt = 0
+            for (y in y0 until y1 step 2) {
+                for (x in x0 until x1 step 2) {
+                    val px = bmp.getPixel(x, y)
+                    val r = Color.red(px)
+                    val g = Color.green(px)
+                    val b = Color.blue(px)
+                    if (g >= 100 && (g - b) >= 40 && g >= r + 10) {
+                        greenCnt++
+                        if (greenCnt >= 12) return false
+                    }
+                }
+            }
+            return true
+        }
+
         // ---- Helper murni (internal agar mudah diuji unit test JVM) ----
 
         internal fun norm(s: String): String = s.lowercase().filter { it.isLetterOrDigit() }
@@ -234,6 +292,17 @@ class EndlessTowerRunner(
             if (prev == next) return false
             if (prev == EtRoomType.UNKNOWN || next == EtRoomType.UNKNOWN) return false
             return true
+        }
+
+        /**
+         * Nomor lantai dalam satu sesi Endless Tower selalu monoton naik (`1 -> 2 -> ... -> 200`).
+         * Tolak regresi palsu akibat OCR terpotong/animasi fade (mis. `"Floor 121"` terbaca `"Floor 2"`)
+         * agar `shopVisitedFloor` & watchdog tidak ter-reset palsu.
+         */
+        internal fun resolveMonotonicFloor(parsedFloor: Int?, lastFloor: Int): Int {
+            if (parsedFloor == null || parsedFloor <= 0) return lastFloor
+            if (lastFloor > 0 && parsedFloor < lastFloor) return lastFloor
+            return parsedFloor
         }
 
         /** Cek apakah banner `"Endless Tower"` tampil di kanan-atas. */
@@ -787,7 +856,7 @@ class EndlessTowerRunner(
             while (isRunning()) {
                 markActivity()
                 val state = readHudState()
-                val floor = state.floor ?: lastFloor
+                val floor = resolveMonotonicFloor(state.floor, lastFloor)
 
                 if (!state.inTower && state.roomType != EtRoomType.BLESSING_MODAL && state.roomType != EtRoomType.DEATH_DIALOG) {
                     // Verifikasi ulang 1 kali agar tidak false-exit saat transisi loading screen antar lantai
@@ -1826,40 +1895,81 @@ class EndlessTowerRunner(
 
     // ---- Pembacaan OCR ----
 
-    private fun readHudState(): EtHudState {
-        val hits = runOcrHits()
-        val floor = parseFloorNumber(hits)
-        val inTower = floor != null || isEndlessTowerBannerVisible(hits)
-        val roomType = classifyRoom(hits)
-        val coins = parseBlueCoins(hits, inStorePanel = false)
-        return EtHudState(
-            inTower = inTower,
-            floor = floor,
-            roomType = roomType,
-            blueCoins = coins,
-            rawTexts = hits
-        )
+    private fun toOcrHits(res: OcrResult, w: Int, h: Int): List<OcrTextHit> {
+        val hits = ArrayList<OcrTextHit>(res.texts.size)
+        for (i in res.texts.indices) {
+            val b = res.boxes[i].boundingRect()
+            hits.add(
+                OcrTextHit(
+                    text = res.texts[i],
+                    cxFrac = ((b.left + b.right) / 2f) / w.toFloat(),
+                    cyFrac = ((b.top + b.bottom) / 2f) / h.toFloat()
+                )
+            )
+        }
+        return hits
     }
 
-    private fun runOcrHits(): List<OcrTextHit> {
+    private fun readHudState(): EtHudState {
+        val ocr = ocrProvider() ?: return EtHudState(false, null, EtRoomType.UNKNOWN, null, emptyList())
+        val bmp = capture() ?: return EtHudState(false, null, EtRoomType.UNKNOWN, null, emptyList())
+        val w = bmp.width.coerceAtLeast(1)
+        val h = bmp.height.coerceAtLeast(1)
+        val t0 = System.currentTimeMillis()
+        return try {
+            // Tahap 1: ROI-Crop + Upscale cepat (~2-5x lebih cepat & teks "Floor 100" 2x lebih tajam)
+            val fastRes = ocr.processRegions(bmp, ET_HUD_ROIS, includeAllConfidenceScores = true)
+            val fastHits = toOcrHits(fastRes, w, h)
+            val fastFloor = parseFloorNumber(fastHits)
+            val fastInTower = fastFloor != null || isEndlessTowerBannerVisible(fastHits)
+            val fastRoom = classifyRoom(fastHits)
+            val hpEmpty = isHpBarDepleted(bmp)
+
+            if (!shouldFallbackToFullFrame(fastInTower, fastRoom, hpEmpty)) {
+                val elapsed = System.currentTimeMillis() - t0
+                Log.d(TAG, "HUD ROI-OCR ${elapsed}ms: F=$fastFloor room=$fastRoom hits=${fastHits.size}")
+                return EtHudState(
+                    inTower = fastInTower,
+                    floor = fastFloor,
+                    roomType = fastRoom,
+                    blueCoins = parseBlueCoins(fastHits, inStorePanel = false),
+                    rawTexts = fastHits
+                )
+            }
+
+            // Tahap 2 (hanya saat modal Blessing/Death, HP kosong, UNKNOWN, atau di luar tower):
+            // jalankan full-frame pada bitmap yang sama sambil mempertahankan hasil ROI 2x di depan.
+            val fullRes = ocr.processImage(bmp, includeAllConfidenceScores = true, contextTag = "et_full_fallback")
+            val mergedHits = fastHits + toOcrHits(fullRes, w, h)
+            val floor = parseFloorNumber(mergedHits)
+            val inTower = floor != null || isEndlessTowerBannerVisible(mergedHits)
+            val roomType = classifyRoom(mergedHits)
+            val coins = parseBlueCoins(mergedHits, inStorePanel = false)
+            val elapsed = System.currentTimeMillis() - t0
+            Log.d(TAG, "HUD ROI+Full ${elapsed}ms (hpEmpty=$hpEmpty): F=$floor room=$roomType hits=${mergedHits.size}")
+            EtHudState(
+                inTower = inTower,
+                floor = floor,
+                roomType = roomType,
+                blueCoins = coins,
+                rawTexts = mergedHits
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "HUD OCR error: ${t.message}")
+            EtHudState(false, null, EtRoomType.UNKNOWN, null, emptyList())
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    private fun runOcrHits(contextTag: String = "et_nav"): List<OcrTextHit> {
         val ocr = ocrProvider() ?: return emptyList()
         val bmp = capture() ?: return emptyList()
         val w = bmp.width.coerceAtLeast(1)
         val h = bmp.height.coerceAtLeast(1)
         return try {
-            val res = ocr.processImage(bmp, includeAllConfidenceScores = true)
-            val hits = ArrayList<OcrTextHit>(res.texts.size)
-            for (i in res.texts.indices) {
-                val b = res.boxes[i].boundingRect()
-                hits.add(
-                    OcrTextHit(
-                        text = res.texts[i],
-                        cxFrac = ((b.left + b.right) / 2f) / w.toFloat(),
-                        cyFrac = ((b.top + b.bottom) / 2f) / h.toFloat()
-                    )
-                )
-            }
-            hits
+            val res = ocr.processImage(bmp, includeAllConfidenceScores = true, contextTag = contextTag)
+            toOcrHits(res, w, h)
         } catch (t: Throwable) {
             Log.w(TAG, "OCR error: ${t.message}")
             emptyList()

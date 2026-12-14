@@ -59,7 +59,10 @@ class OcrProcessor(
     private val useAngleClassification: Boolean = true,
     private val debugOptions: DebugOptions = DebugOptions(),
     sharedDetectionSession: OrtSession? = null,
-    sharedClassificationSession: OrtSession? = null
+    sharedClassificationSession: OrtSession? = null,
+    private val cropCollector: OcrCropCollector? = null,
+    private val sessionLock: java.util.concurrent.locks.ReentrantReadWriteLock =
+        java.util.concurrent.locks.ReentrantReadWriteLock()
 ) {
     companion object {
         private const val MIN_RECOGNITION_SCORE = 0.8f
@@ -84,7 +87,54 @@ class OcrProcessor(
             if (ownsDet) runCatching { closeDet() }
             if (ownsCls) runCatching { closeCls() }
         }
+
+        /**
+         * Jalankan inferensi di bawah READ lock: close() memakai WRITE lock sehingga
+         * menunggu inferensi yang sedang berjalan selesai sebelum menutup sesi native
+         * (mencegah SIGSEGV di libonnxruntime.so). Murni JVM untuk unit test.
+         */
+        internal inline fun <T> runWithReadLock(
+            lock: java.util.concurrent.locks.ReentrantReadWriteLock,
+            isClosed: () -> Boolean,
+            fallback: () -> T,
+            block: () -> T
+        ): T {
+            if (isClosed()) return fallback()
+            lock.readLock().lock()
+            try {
+                if (isClosed()) return fallback()
+                return block()
+            } finally {
+                lock.readLock().unlock()
+            }
+        }
+
+        /**
+         * Tutup sesi di bawah WRITE lock. markClosed() dipanggil PALING DULU supaya
+         * inferensi baru langsung memakai fallback, lalu writeLock() menunggu inferensi
+         * yang sedang berjalan selesai sebelum closeBlock() dieksekusi. Idempoten.
+         */
+        internal fun closeWithWriteLock(
+            lock: java.util.concurrent.locks.ReentrantReadWriteLock,
+            markClosed: () -> Unit,
+            alreadyClosed: () -> Boolean,
+            closeBlock: () -> Unit
+        ) {
+            markClosed()
+            lock.writeLock().lock()
+            try {
+                if (!alreadyClosed()) closeBlock()
+            } finally {
+                lock.writeLock().unlock()
+            }
+        }
     }
+
+    // Diset true SEKETIKA saat close() dipanggil: inferensi baru langsung fallback,
+    // writeLock menunggu OrtSession.run() yang sedang berjalan agar sesi native
+    // tidak ditutup di tengah inferensi (SIGSEGV libonnxruntime.so).
+    @Volatile private var closed = false
+    private val nativeClosed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val ortEnv = OrtEnvironment.getEnvironment()
     private val sessionOptions = OrtSession.SessionOptions().apply {
@@ -139,14 +189,19 @@ class OcrProcessor(
      * Buat OcrProcessor kedua (mis. khusus captcha) yang berbagi sesi det & cls dari
      * instance ini sehingga det.onnx & cls.onnx tidak dimuat dua kali ke RAM.
      */
-    fun createWithSharedDetCls(newModelFiles: ModelFiles): OcrProcessor =
+    fun createWithSharedDetCls(
+        newModelFiles: ModelFiles,
+        cropCollector: OcrCropCollector? = null
+    ): OcrProcessor =
         OcrProcessor(
             context = context,
             modelFiles = newModelFiles,
             useAngleClassification = useAngleClassification,
             debugOptions = debugOptions,
             sharedDetectionSession = detectionSession,
-            sharedClassificationSession = classificationSession
+            sharedClassificationSession = classificationSession,
+            cropCollector = cropCollector,
+            sessionLock = sessionLock
         )
 
     private fun loadCharacterDict() {
@@ -157,7 +212,87 @@ class OcrProcessor(
         }
     }
 
-    fun processImage(bitmap: Bitmap, includeAllConfidenceScores: Boolean = false): OcrResult {
+    /**
+     * Jalankan OCR hanya pada satu [OcrRoiSpec] yang di-crop lalu di-upscale sesuai
+     * `roi.scaleFactor`, kemudian petakan seluruh koordinat hasil balik ke ruang piksel
+     * bitmap penuh sehingga pemanggil tidak perlu mengubah logika koordinatnya.
+     */
+    fun processRegion(
+        bitmap: Bitmap,
+        roi: OcrRoiSpec,
+        includeAllConfidenceScores: Boolean = false
+    ): OcrResult {
+        val srcWidth = bitmap.width
+        val srcHeight = bitmap.height
+        val info = OcrRoiHelper.computeScaledRoiInfo(srcWidth, srcHeight, roi)
+            ?: return OcrResult(emptyList(), emptyList(), emptyList(), emptyList())
+
+        var cropped: Bitmap? = null
+        var upscaled: Bitmap? = null
+        return try {
+            cropped = Bitmap.createBitmap(
+                bitmap,
+                info.cropRect.left,
+                info.cropRect.top,
+                info.cropRect.width,
+                info.cropRect.height
+            )
+            val inputBmp = if (info.scaledWidth != info.cropRect.width || info.scaledHeight != info.cropRect.height) {
+                Bitmap.createScaledBitmap(cropped, info.scaledWidth, info.scaledHeight, true).also {
+                    upscaled = it
+                }
+            } else {
+                cropped
+            }
+            val roiResult = processImage(
+                bitmap = inputBmp,
+                includeAllConfidenceScores = includeAllConfidenceScores,
+                contextTag = roi.tag
+            )
+            OcrRoiHelper.remapOcrResultToFullScreen(roiResult, info, srcWidth, srcHeight)
+        } finally {
+            val u = upscaled
+            val c = cropped
+            if (u != null && u !== c && u !== bitmap && !u.isRecycled) {
+                u.recycle()
+            }
+            if (c != null && c !== bitmap && !c.isRecycled) {
+                c.recycle()
+            }
+        }
+    }
+
+    /** Jalankan OCR terfokus pada beberapa [OcrRoiSpec] dan gabungkan hasilnya dalam koordinat layar penuh. */
+    fun processRegions(
+        bitmap: Bitmap,
+        rois: List<OcrRoiSpec>,
+        includeAllConfidenceScores: Boolean = false
+    ): OcrResult {
+        if (rois.isEmpty()) return OcrResult(emptyList(), emptyList(), emptyList(), emptyList())
+        val partials = ArrayList<OcrResult>(rois.size)
+        for (roi in rois) {
+            partials.add(processRegion(bitmap, roi, includeAllConfidenceScores))
+        }
+        return OcrRoiHelper.mergeOcrResults(partials)
+    }
+
+    fun processImage(
+        bitmap: Bitmap,
+        includeAllConfidenceScores: Boolean = false,
+        contextTag: String = "full"
+    ): OcrResult = runWithReadLock(
+        sessionLock,
+        { closed },
+        { OcrResult(emptyList(), emptyList(), emptyList(), emptyList()) }
+    ) {
+        processImageLocked(bitmap, includeAllConfidenceScores, contextTag)
+    }
+
+    private fun processImageLocked(
+        bitmap: Bitmap,
+        includeAllConfidenceScores: Boolean,
+        contextTag: String
+    ): OcrResult {
         // Step 1: Text Detection
         val detectionResult = detectText(bitmap)
 
@@ -223,6 +358,18 @@ class OcrProcessor(
                 logDebug("Detected ${recognitionResults.size} regions")
                 recognitionResults.forEachIndexed { index, result ->
                     logDebug("[$index] score=${"%.3f".format(result.confidence)} text=${result.text}")
+                }
+            }
+
+            if (cropCollector != null) {
+                for (i in recognitionResults.indices) {
+                    val rec = recognitionResults[i]
+                    cropCollector.maybeCollectBitmap(
+                        bitmap = croppedImages[i],
+                        predictedText = rec.text,
+                        score = rec.confidence,
+                        contextTag = contextTag
+                    )
                 }
             }
 
@@ -407,14 +554,20 @@ class OcrProcessor(
     }
 
     fun close() {
-        closeOwnedSessions(
-            ownsDetectionSession,
-            ownsClassificationSession,
-            { detectionSession.close() },
-            { recognitionSession.close() },
-            { classificationSession?.close() }
-        )
-        runCatching { sessionOptions.close() }
+        closeWithWriteLock(
+            lock = sessionLock,
+            markClosed = { closed = true },
+            alreadyClosed = { !nativeClosed.compareAndSet(false, true) }
+        ) {
+            closeOwnedSessions(
+                ownsDetectionSession,
+                ownsClassificationSession,
+                { detectionSession.close() },
+                { recognitionSession.close() },
+                { classificationSession?.close() }
+            )
+            runCatching { sessionOptions.close() }
+        }
     }
 }
 

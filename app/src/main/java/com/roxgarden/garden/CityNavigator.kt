@@ -10,6 +10,8 @@ import kotlinx.coroutines.withContext
 import com.roxgarden.core.ScreenId
 import com.roxgarden.core.UiAction
 import com.roxgarden.core.UiScreenGraph
+import com.roxgarden.vision.RoxUiClass
+import com.roxgarden.vision.RoxUiDetector
 
 /**
  * FITUR TERPISAH — navigasi ke kota dengan weather boost lewat menu Life > Gardening.
@@ -33,7 +35,8 @@ class CityNavigator(
     private val regionPx: (String, Bitmap) -> IntArray? = { _, _ -> null },  // ambil bounds region kalibrasi
     private val back: () -> Unit = {},   // tombol Back — tutup panel yang terlanjur terbuka saat gagal
     private val saveGridOrders: (String) -> Unit = {},
-    private val loadGridOrders: () -> String? = { null }
+    private val loadGridOrders: () -> String? = { null },
+    private val uiDetectorProvider: () -> RoxUiDetector? = { null }
 ) {
     companion object {
         private const val TAG = "CityNavigator"
@@ -50,6 +53,71 @@ class CityNavigator(
         // Tombol UI posisi tetap (fraksi layar) — Life di panel kanan
         private const val LIFE_FX = 0.72f
         private const val LIFE_FY = 0.66f
+        // Panah pink bersayap kanan-atas di sub-panel Life (Mining/Fishing/Gardening) untuk balik ke Ro Life
+        private const val LIFE_SUBPANEL_BACK_FX = 0.934f
+        private const val LIFE_SUBPANEL_BACK_FY = 0.128f
+        // Koordinat kalibrasi kartu Gardening di halaman Ro Life (UiScreenGraph.LIFE_SKILLS openEdge)
+        private const val LIFE_GARDENING_TILE_FX = 0.379f
+        private const val LIFE_GARDENING_TILE_FY = 0.722f
+
+        internal enum class LifeOpenState {
+            ALREADY_GARDENING_ENCYCLOPEDIA,
+            LIFE_OVERVIEW,
+            OTHER_LIFE_SUBPANEL,
+            UNKNOWN
+        }
+
+        private val OTHER_LIFE_SUBPANEL_MARKERS = listOf(
+            "mining encyclopedia", "mining level",
+            "fishing encyclopedia", "fishing level",
+            "smelting encyclopedia", "smelting level",
+            "cooking encyclopedia", "cooking level",
+            "crafting encyclopedia", "crafting level"
+        )
+        private val LIFE_OVERVIEW_PEERS = listOf("mining", "fishing", "smelting", "cooking")
+
+        /**
+         * Klasifikasikan layar yang muncul tepat setelah mengetuk ikon `Life`.
+         * Di ROX, bila sebelumnya `Gardening Encyclopedia` ditutup lewat `PressBack`, mengetuk `Life`
+         * sering langsung membuka kembali `Gardening Encyclopedia` (melewati halaman kartu `Ro Life`).
+         */
+        internal fun classifyAfterLifeTap(texts: List<String>): LifeOpenState {
+            val joined = texts.joinToString(" ").lowercase()
+            if (joined.isBlank()) return LifeOpenState.UNKNOWN
+            val screen = UiScreenGraph.identify(joined).screen
+            if (screen == ScreenId.GARDENING_ENCYCLOPEDIA) {
+                return LifeOpenState.ALREADY_GARDENING_ENCYCLOPEDIA
+            }
+            if (OTHER_LIFE_SUBPANEL_MARKERS.any { it in joined }) {
+                return LifeOpenState.OTHER_LIFE_SUBPANEL
+            }
+            if (screen == ScreenId.LIFE_SKILLS ||
+                ("gardening" in joined && LIFE_OVERVIEW_PEERS.any { it in joined })
+            ) {
+                return LifeOpenState.LIFE_OVERVIEW
+            }
+            return LifeOpenState.UNKNOWN
+        }
+
+        /**
+         * Cari fraksi pusat kartu `"Gardening"` dari hasil OCR pada halaman `Ro Life`
+         * sebagai fallback saat template `gardening_btn.png` gagal cocok (mis. level naik dari Lv.9 ke Lv.11).
+         */
+        internal fun findGardeningCardPoint(items: List<Triple<String, Float, Float>>): Pair<Float, Float>? {
+            for ((text, cxFrac, cyFrac) in items) {
+                if (cxFrac !in 0.08f..0.92f || cyFrac !in 0.15f..0.88f) continue
+                val norm = text.lowercase().filter { it.isLetter() }
+                if (norm == "gardening" ||
+                    (norm.startsWith("gardening") &&
+                        "encyclopedia" !in norm &&
+                        "level" !in norm &&
+                        "exp" !in norm)
+                ) {
+                    return cxFrac to cyFrac
+                }
+            }
+            return null
+        }
 
         // Panel kanan punya DUA mode: menu (Guild/Life/Pet/...) dan roda skill. Game sering balik
         // sendiri ke mode skill setelah AFK → tombol Life HILANG total, tap fixed jadi nyasar ke skill.
@@ -737,7 +805,8 @@ class CityNavigator(
             tap = tap,
             tapFrac = tapFrac,
             back = back,
-            ocrProvider = ocrProvider
+            ocrProvider = ocrProvider,
+            uiDetectorProvider = uiDetectorProvider
         )
     }
 
@@ -749,8 +818,18 @@ class CityNavigator(
 
     /** Panel kanan sedang mode menu (ada Life) atau mode roda skill? */
     private suspend fun isLifeMenuVisible(): Boolean {
-        val ocr = ocrProvider() ?: return false
         val shot = captureRetry() ?: return false
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val frame = uiDet.detectFrame(shot)
+            val lifeHit = frame.best(RoxUiClass.LIFE_ICON, 0.50f)
+            if (lifeHit != null) {
+                Log.d(TAG, "panel kanan: MENU (YOLO life_icon conf=${"%.2f".format(lifeHit.confidence)} ${frame.inferenceMs}ms)")
+                shot.recycle()
+                return true
+            }
+        }
+        val ocr = ocrProvider() ?: run { shot.recycle(); return false }
         val w = shot.width; val h = shot.height
         val x0 = (w * 0.66f).toInt(); val y0 = (h * 0.44f).toInt()
         val cw = w - x0; val chh = (h * 0.88f).toInt() - y0
@@ -766,6 +845,25 @@ class CityNavigator(
         val visible = MENU_MARKERS.any { it in joined }
         Log.d(TAG, "panel kanan: ${if (visible) "MENU (Life ada)" else "SKILL (Life tidak ada)"} — baca: ${texts.joinToString(" | ")}")
         return visible
+    }
+
+    /** Tap tombol Life — pakai pusat deteksi YOLO jika terlihat, fallback ke koordinat tetap. */
+    private suspend fun tapLifeButton() {
+        val uiDet = uiDetectorProvider()
+        if (uiDet != null) {
+            val shot = captureRetry()
+            if (shot != null) {
+                val frame = try { uiDet.detectFrame(shot) } finally { shot.recycle() }
+                val lifeHit = frame.best(RoxUiClass.LIFE_ICON, 0.50f)
+                if (lifeHit != null) {
+                    Log.d(TAG, "tap Life (YOLO conf=${"%.2f".format(lifeHit.confidence)}) → frac(${"%.3f".format(lifeHit.cxFrac)},${"%.3f".format(lifeHit.cyFrac)})")
+                    tapFrac(lifeHit.cxFrac, lifeHit.cyFrac)
+                    return
+                }
+            }
+        }
+        Log.d(TAG, "tap Life (fixed) → frac($LIFE_FX,$LIFE_FY)")
+        tapFrac(LIFE_FX, LIFE_FY)
     }
 
     /**
@@ -799,8 +897,7 @@ class CityNavigator(
         val ocr = ocrProvider() ?: return null
         if (!ensureLifeMenuOpen()) return null
 
-        Log.d(TAG, "readStaminaFromLifePanel: tap Life -> frac($LIFE_FX,$LIFE_FY)")
-        tapFrac(LIFE_FX, LIFE_FY)
+        tapLifeButton()
         delay(D_NAV)
 
         try {
@@ -909,13 +1006,11 @@ class CityNavigator(
             return false
         }
 
-        // Life button: posisi tetap di panel kanan (template terlalu kecil → false positive)
-        Log.d(TAG, "tap Life (fixed) → frac($LIFE_FX,$LIFE_FY)")
-        tapFrac(LIFE_FX, LIFE_FY)
+        // Life button: YOLO dulu jika tersedia, fallback koordinat tetap di panel kanan
+        tapLifeButton()
         delay(D_NAV)
 
-        if (!tapTemplate("map_icons/gardening_btn.png", "Gardening")) { closePanels(); return false }
-        delay(D_NAV)
+        if (!openGardeningFromLifeScreen()) { closePanels(); return false }
 
         if (!scrollFindPlant(plant)) { closePanels(); return false }
         delay(D_NAV)
@@ -926,6 +1021,112 @@ class CityNavigator(
         val arrived = if (force) waitUntilGardenReachable() else waitUntilArrived(city)
         if (!arrived) { closePanels(); return false }
         return true
+    }
+
+    /**
+     * Pastikan layar masuk ke `Gardening Encyclopedia` setelah tombol `Life` diketuk:
+     * 1. Jika ROX langsung memulihkan `Gardening Encyclopedia` -> langsung sukses tanpa mencari kartu `Gardening`.
+     * 2. Jika ROX memulihkan sub-panel Life lain (Mining/Fishing/Cooking/Smelting) -> ketuk panah kembali ke `Ro Life`.
+     * 3. Jika di `Ro Life` -> coba template `gardening_btn.png`, lalu fallback OCR `"Gardening"`, lalu koordinat kalibrasi.
+     */
+    private suspend fun openGardeningFromLifeScreen(): Boolean {
+        for (attempt in 0..1) {
+            val screen = captureRetry() ?: return false
+            val sw = screen.width.coerceAtLeast(1).toFloat()
+            val sh = screen.height.coerceAtLeast(1).toFloat()
+            val uiFrame = uiDetectorProvider()?.detectFrame(screen)
+            val yoloGardenCard = uiFrame?.best(RoxUiClass.GARDENING_CARD, 0.55f)
+            if (yoloGardenCard != null) {
+                val (tx, ty) = yoloGardenCard.centerPx(sw, sh)
+                screen.recycle()
+                Log.d(TAG, "tap 'Gardening' (YOLO conf=${"%.2f".format(yoloGardenCard.confidence)} ${uiFrame.inferenceMs}ms) → (${tx.toInt()},${ty.toInt()})")
+                tap(tx, ty)
+                delay(D_NAV)
+                return true
+            }
+            val yoloBackArrow = uiFrame?.best(RoxUiClass.BACK_ARROW_BTN, 0.55f)
+            val ocr = ocrProvider()
+
+            val ocrRes = if (ocr != null) {
+                try {
+                    ocr.processImage(screen, includeAllConfidenceScores = true, contextTag = "life_open")
+                } catch (t: Throwable) {
+                    Log.w(TAG, "openGardeningFromLifeScreen OCR error: ${t.message}")
+                    null
+                }
+            } else {
+                null
+            }
+
+            val aboveChatTexts = ArrayList<String>()
+            val ocrItems = ArrayList<Triple<String, Float, Float>>()
+            if (ocrRes != null) {
+                for (i in ocrRes.texts.indices) {
+                    val r = ocrRes.boxes[i].boundingRect()
+                    val cxFrac = ((r.left + r.right) / 2f) / sw
+                    val cyFrac = ((r.top + r.bottom) / 2f) / sh
+                    val txt = ocrRes.texts[i]
+                    if (UiScreenGraph.shouldIncludeOcrBox(cxFrac, cyFrac, txt.lowercase())) {
+                        aboveChatTexts.add(txt)
+                    }
+                    ocrItems.add(Triple(txt, cxFrac, cyFrac))
+                }
+            }
+
+            val state = classifyAfterLifeTap(aboveChatTexts)
+            when (state) {
+                LifeOpenState.ALREADY_GARDENING_ENCYCLOPEDIA -> {
+                    screen.recycle()
+                    Log.d(TAG, "tap Life langsung masuk Gardening Encyclopedia -> lewati tap kartu Gardening")
+                    return true
+                }
+                LifeOpenState.OTHER_LIFE_SUBPANEL -> {
+                    screen.recycle()
+                    if (attempt == 0) {
+                        val bx = yoloBackArrow?.cxFrac ?: LIFE_SUBPANEL_BACK_FX
+                        val by = yoloBackArrow?.cyFrac ?: LIFE_SUBPANEL_BACK_FY
+                        Log.d(TAG, "tap Life membuka sub-panel Life lain -> tap panah kembali ke Ro Life (${"%.3f".format(bx)},${"%.3f".format(by)})")
+                        tapFrac(bx, by)
+                        delay(D_NAV)
+                        continue
+                    }
+                    Log.w(TAG, "tetap di sub-panel Life lain setelah tap kembali")
+                    return false
+                }
+                LifeOpenState.LIFE_OVERVIEW, LifeOpenState.UNKNOWN -> {
+                    val tmpl = getTemplate("map_icons/gardening_btn.png")
+                    val pos = if (tmpl != null) {
+                        withContext(Dispatchers.Default) { findTemplate(screen, tmpl) }
+                    } else {
+                        null
+                    }
+                    screen.recycle()
+
+                    if (pos != null) {
+                        Log.d(TAG, "tap 'Gardening' (template) → (${pos.first.toInt()},${pos.second.toInt()})")
+                        tap(pos.first, pos.second)
+                        delay(D_NAV)
+                        return true
+                    }
+                    val cardFrac = findGardeningCardPoint(ocrItems)
+                    if (cardFrac != null) {
+                        Log.d(TAG, "tap 'Gardening' (OCR fallback) → frac(${"%.3f".format(cardFrac.first)},${"%.3f".format(cardFrac.second)})")
+                        tapFrac(cardFrac.first, cardFrac.second)
+                        delay(D_NAV)
+                        return true
+                    }
+                    if (state == LifeOpenState.LIFE_OVERVIEW) {
+                        Log.d(TAG, "tap 'Gardening' (LIFE_SKILLS coord fallback) → frac($LIFE_GARDENING_TILE_FX,$LIFE_GARDENING_TILE_FY)")
+                        tapFrac(LIFE_GARDENING_TILE_FX, LIFE_GARDENING_TILE_FY)
+                        delay(D_NAV)
+                        return true
+                    }
+                    Log.w(TAG, "openGardeningFromLifeScreen: layar bukan Ro Life / Gardening Encyclopedia (teks=${aboveChatTexts.take(8).joinToString(" | ")})")
+                    return false
+                }
+            }
+        }
+        return false
     }
 
     // ── util ──

@@ -69,6 +69,41 @@ class ModelManager(private val context: Context) {
         private val CAPTCHA_FILES = listOf("rec.onnx", "dict.txt")
         private const val CAPTCHA_VERSION = "captcha-rec-v1"
 
+        // ── ROX UI custom rec model (opsional, di-bundle di APK assets) ──
+        // Letakkan rec.onnx + dict.txt hasil fine-tuning font UI ROX di app/src/main/assets/ocr_rox_ui/
+        // untuk langsung mengganti recognizer utama tanpa menyentuh det.onnx & cls.onnx.
+        private const val ASSETS_ROX_UI_DIR = "ocr_rox_ui"
+        private const val ROX_UI_CACHE_DIR = "ocr_rox_ui"
+        internal val ROX_UI_FILES = listOf("rec.onnx", "dict.txt")
+        private const val ROX_UI_VERSION = "rox-ui-rec-v1"
+
+        /**
+         * Terapkan recognizer khusus ROX UI (`rec.onnx` + `dict.txt`) di atas [base] bila seluruh
+         * berkas tersedia di [availableAssets] dan berhasil diekstrak secara atomik. Jika belum ada
+         * atau gagal ekstrak, kembalikan [base] tanpa perubahan (fallback mulus).
+         */
+        internal fun resolveRecognizerOverride(
+            base: ModelFiles,
+            overrideDir: File,
+            overrideVersion: String,
+            availableAssets: Set<String>,
+            openStream: (String) -> InputStream
+        ): ModelFiles {
+            if (!ROX_UI_FILES.all { it in availableAssets }) return base
+            val extracted = extractAssetsAtomically(
+                dir = overrideDir,
+                version = overrideVersion,
+                filenames = ROX_UI_FILES,
+                openStream = openStream
+            )
+            if (!extracted) return base
+            return base.copy(
+                version = "${base.version}+$overrideVersion",
+                recognitionModel = File(overrideDir, "rec.onnx"),
+                dictionaryFile = File(overrideDir, "dict.txt")
+            )
+        }
+
         /**
          * Menyalin aset model ke [dir] dengan two-phase staging atomik (semua file disalin ke `.tmp`
          * dulu, baru di-move serentak setelah semuanya sukses) dan menyegarkan cache otomatis saat
@@ -184,21 +219,47 @@ class ModelManager(private val context: Context) {
         File(context.filesDir, CAPTCHA_CACHE_DIR)
     }
 
+    private val roxUiDirectory: File by lazy {
+        File(context.filesDir, ROX_UI_CACHE_DIR)
+    }
+
     private val modelMutex = Mutex()
 
     suspend fun ensureModels(): ModelFiles {
         return modelMutex.withLock {
-            // 1. Cek dulu English override di APK assets
+            // 1. Cek dulu English override di APK assets, lalu fallback download PP-OCRv5 default
             val overrideFiles = tryLoadFromAssets()
-            if (overrideFiles != null) {
+            val base = if (overrideFiles != null) {
                 Log.d(TAG, "Using English OCR models from assets/$ASSETS_OVERRIDE_DIR")
-                return@withLock overrideFiles
+                overrideFiles
+            } else {
+                Log.d(TAG, "English override tidak ditemukan, pakai PP-OCRv5 default")
+                downloadDefaultModels()
             }
 
-            // 2. Fallback: download PP-OCRv5 default
-            Log.d(TAG, "English override tidak ditemukan, pakai PP-OCRv5 default")
-            downloadDefaultModels()
+            // 2. Jika recognizer khusus ROX UI tersedia di assets/ocr_rox_ui/, timpa rec + dict
+            val resolved = tryApplyRoxUiOverride(base)
+            if (resolved.version != base.version) {
+                Log.d(TAG, "ROX UI custom recognizer aktif: ${resolved.version}")
+            }
+            return@withLock resolved
         }
+    }
+
+    private fun tryApplyRoxUiOverride(base: ModelFiles): ModelFiles {
+        val assetMan = context.assets
+        val available = try {
+            assetMan.list(ASSETS_ROX_UI_DIR)?.toSet() ?: emptySet()
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot list assets/$ASSETS_ROX_UI_DIR: ${e.message}")
+            return base
+        }
+        return resolveRecognizerOverride(
+            base = base,
+            overrideDir = roxUiDirectory,
+            overrideVersion = ROX_UI_VERSION,
+            availableAssets = available
+        ) { name -> assetMan.open("$ASSETS_ROX_UI_DIR/$name") }
     }
 
     // ─────────────────────────────────────────────

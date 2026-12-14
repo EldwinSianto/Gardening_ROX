@@ -1,0 +1,22 @@
+# Canonical 18-class taxonomy for ROX universal UI detector (rox_ui_v1.onnx)
+# Keep IDs strictly in sync with RoxUiClass enum in Kotlin!
+nc: 18
+names:
+  0: toolbar_toggle_open
+  1: toolbar_toggle_closed
+  2: carnival_icon
+  3: panel_switch_arrow
+  4: life_icon
+  5: backpack_icon
+  6: auto_fight_on
+  7: auto_fight_off
+  8: quest_tab_active
+  9: quest_tab_inactive
+  10: gardening_orb
+  11: fly_wing_popup
+  12: interact_hand
+  13: gardening_card
+  14: mission_board_card
+  15: mission_done_check
+  16: close_x_btn
+  17: back_arrow_btn

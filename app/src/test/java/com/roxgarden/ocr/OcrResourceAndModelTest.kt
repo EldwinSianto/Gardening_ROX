@@ -10,6 +10,9 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 class OcrResourceAndModelTest {
 
@@ -200,5 +203,119 @@ class OcrResourceAndModelTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    // ── Pilar 1: ModelManager.resolveRecognizerOverride (assets/ocr_rox_ui/) ──
+
+    @Test
+    fun resolveRecognizerOverrideKeepsBaseWhenRoxUiAssetsMissingAndAppliesWhenPresent() {
+        val root = Files.createTempDirectory("model_mgr_rox_ui_").toFile()
+        try {
+            val baseDir = File(root, "ocr_english").apply { mkdirs() }
+            val roxUiDir = File(root, "ocr_rox_ui")
+            val base = ModelFiles(
+                version = "english-assets-v1",
+                baseDir = baseDir,
+                detectionModel = File(baseDir, "det.onnx"),
+                recognitionModel = File(baseDir, "rec.onnx"),
+                classificationModel = File(baseDir, "cls.onnx"),
+                dictionaryFile = File(baseDir, "dict.txt")
+            )
+
+            // 1. Jika assets/ocr_rox_ui/ belum ada -> fallback mulus ke base
+            val unchanged = ModelManager.resolveRecognizerOverride(
+                base = base,
+                overrideDir = roxUiDir,
+                overrideVersion = "rox-ui-rec-v1",
+                availableAssets = emptySet()
+            ) { error("Tidak boleh membuka stream saat asset tidak ada") }
+            assertEquals(base, unchanged)
+
+            // 2. Jika hanya ada rec.onnx tanpa dict.txt -> tetap fallback ke base
+            val partial = ModelManager.resolveRecognizerOverride(
+                base = base,
+                overrideDir = roxUiDir,
+                overrideVersion = "rox-ui-rec-v1",
+                availableAssets = setOf("rec.onnx")
+            ) { error("Tidak boleh membuka stream saat dict.txt hilang") }
+            assertEquals(base, partial)
+
+            // 3. Jika lengkap (rec.onnx + dict.txt) -> det & cls tetap base, rec & dict ganti ke roxUiDir!
+            val upgraded = ModelManager.resolveRecognizerOverride(
+                base = base,
+                overrideDir = roxUiDir,
+                overrideVersion = "rox-ui-rec-v1",
+                availableAssets = setOf("rec.onnx", "dict.txt")
+            ) { name -> ByteArrayInputStream("rox-ui-$name".toByteArray(Charsets.UTF_8)) }
+
+            assertEquals("english-assets-v1+rox-ui-rec-v1", upgraded.version)
+            assertEquals(base.detectionModel, upgraded.detectionModel)
+            assertEquals(base.classificationModel, upgraded.classificationModel)
+            assertEquals(File(roxUiDir, "rec.onnx"), upgraded.recognitionModel)
+            assertEquals(File(roxUiDir, "dict.txt"), upgraded.dictionaryFile)
+            assertEquals("rox-ui-rec.onnx", upgraded.recognitionModel.readText(Charsets.UTF_8))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    // ── closeWithWriteLock / runWithReadLock concurrency ──────────────────────
+
+    @Test
+    fun closeWithWriteLock_waitsForActiveReadLock_beforeCloseBlock() {
+        val lock = ReentrantReadWriteLock()
+        var closed = false
+        var closeBlockExecuted = false
+        val readLatch = CountDownLatch(1)
+        val closeLatch = CountDownLatch(1)
+
+        // Thread 1: simulate an active read-lock (inference in progress)
+        val readThread = Thread {
+            OcrProcessor.runWithReadLock(
+                lock = lock,
+                isClosed = { closed },
+                fallback = { "fallback" },
+                block = {
+                    readLatch.countDown()   // signal: read lock is held
+                    try { Thread.sleep(200) } catch (_: InterruptedException) {}
+                    "result"
+                }
+            )
+        }
+
+        // Thread 2: close — should block until read lock is released
+        val closeThread = Thread {
+            OcrProcessor.closeWithWriteLock(
+                lock = lock,
+                markClosed = { closed = true },
+                alreadyClosed = { false },
+                closeBlock = {
+                    closeBlockExecuted = true
+                    closeLatch.countDown()
+                }
+            )
+        }
+
+        readThread.start()
+        assertTrue("Read lock should be acquired", readLatch.await(2, TimeUnit.SECONDS))
+
+        closeThread.start()
+        // closeBlock must NOT have executed yet (read lock still held)
+        Thread.sleep(50)
+        assertFalse("closeBlock should not execute while read lock is held", closeBlockExecuted)
+
+        readThread.join(2000)
+        assertTrue("closeLatch should fire after read lock released", closeLatch.await(2, TimeUnit.SECONDS))
+        closeThread.join(2000)
+        assertTrue("closeBlock should have executed", closeBlockExecuted)
+
+        // After close, runWithReadLock should return fallback without executing block
+        val result = OcrProcessor.runWithReadLock(
+            lock = lock,
+            isClosed = { closed },
+            fallback = { "fallback" },
+            block = { fail("block should not execute after close"); "unreachable" }
+        )
+        assertEquals("fallback", result)
     }
 }
