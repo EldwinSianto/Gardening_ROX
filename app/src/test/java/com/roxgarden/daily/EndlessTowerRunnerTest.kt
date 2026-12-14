@@ -88,6 +88,16 @@ class EndlessTowerRunnerTest {
                 )
             )
         )
+        // OCR huruf 'C' terpotong pada "Claimed" -> "laimed" / "laimec"
+        assertEquals(
+            EtRoomType.BOSS_PORTAL,
+            EndlessTowerRunner.classifyRoom(
+                listOf(
+                    OcrTextHit("Dragon Fly", 0.82f, 0.35f),
+                    OcrTextHit("laimed", 0.72f, 0.40f)
+                )
+            )
+        )
         assertEquals(
             EtRoomType.BOSS_ACTIVE,
             EndlessTowerRunner.classifyRoom(

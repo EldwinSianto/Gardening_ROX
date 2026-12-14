@@ -284,7 +284,7 @@ class EndlessTowerRunner(
             if (bossHpBarVisible) {
                 return EtRoomType.BOSS_ACTIVE
             }
-            if (objNorm.any { it.contains("claimed") }) {
+            if (objNorm.any { it.contains("claimed") || it.contains("laimed") || it.contains("laimec") }) {
                 return EtRoomType.BOSS_PORTAL
             }
             if (objNorm.any { it.contains("exterminate") }) {
@@ -429,13 +429,14 @@ class EndlessTowerRunner(
             while (y < y1) {
                 var x = x0
                 while (x < x1) {
-                    // Lewati area kotak objective kanan-tengah, banner news, dan bar HP/SP karakter di tengah
+                    // Lewati area kotak objective kanan-tengah, banner news, tubuh/aura karakter (mis. aura api Mage/Knight), dan bar HP/SP
                     val fx = x.toFloat() / w
                     val fy = y.toFloat() / h
                     val inObjectiveBox = fx >= 0.65f && fy <= 0.44f
                     val inNewsBanner = fy <= 0.28f
+                    val inCharBodyAura = fx in 0.43f..0.57f && fy in 0.40f..0.585f
                     val inCharHpSpBar = fx in 0.44f..0.56f && fy in 0.61f..0.68f
-                    if (!inObjectiveBox && !inNewsBanner && !inCharHpSpBar) {
+                    if (!inObjectiveBox && !inNewsBanner && !inCharBodyAura && !inCharHpSpBar) {
                         val px = bmp.getPixel(x, y)
                         val r = Color.red(px)
                         val g = Color.green(px)
@@ -668,11 +669,10 @@ class EndlessTowerRunner(
                     )
                 }
 
-                // Watchdog stuck per lantai
+                // Watchdog stuck per lantai: JANGAN tap Leave agar jatah Tower Key mingguan (3x) tidak hangus!
                 if (System.currentTimeMillis() - lastProgressMs > STUCK_TIMEOUT_MS) {
-                    Log.w(TAG, "Stuck di Floor $floor > ${STUCK_TIMEOUT_MS / 1000}s -> Leave")
-                    hud("⚠ ET macet di Floor $floor -> keluar")
-                    leaveTower()
+                    Log.w(TAG, "Stuck di Floor $floor > ${STUCK_TIMEOUT_MS / 1000}s -> berhenti di dalam tower (TIDAK Leave)")
+                    hud("⚠ ET macet di F$floor — berhenti (Key aman, tidak Leave)")
                     return EndlessTowerResult(
                         highestFloor = highestFloor,
                         floorsCleared = (highestFloor - (startFloor ?: 1)).coerceAtLeast(0),
