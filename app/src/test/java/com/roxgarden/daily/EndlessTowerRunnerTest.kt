@@ -230,6 +230,16 @@ class EndlessTowerRunnerTest {
                 listOf(OcrTextHit("Tower Key Remaining: 3", 0.74f, 0.31f))
             )
         )
+        assertTrue(
+            EndlessTowerRunner.isTopRightToolbarExpanded(
+                listOf(OcrTextHit("Season", 0.63f, 0.11f), OcrTextHit("Carnival", 0.70f, 0.11f))
+            )
+        )
+        assertFalse(
+            EndlessTowerRunner.isTopRightToolbarExpanded(
+                listOf(OcrTextHit("Byalan Island", 0.90f, 0.04f))
+            )
+        )
     }
 
     @Test

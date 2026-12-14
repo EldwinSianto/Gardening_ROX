@@ -360,6 +360,14 @@ class EndlessTowerRunner(
             }
         }
 
+        /** Cek apakah toolbar ikon kanan-atas (Season/Carnival/Exchange Center) sedang terbuka penuh. */
+        internal fun isTopRightToolbarExpanded(texts: List<OcrTextHit>): Boolean {
+            return texts.any {
+                it.cxFrac in 0.52f..0.82f && it.cyFrac <= 0.16f &&
+                    (norm(it.text) == "season" || norm(it.text) == "carnival" || norm(it.text).contains("exchangecenter"))
+            }
+        }
+
         /** Cari koordinat tap NPC Sundries Store (Vienna Lindra) lewat label overhead OCR. */
         internal fun findSundriesNpcTapPoint(texts: List<OcrTextHit>): Pair<Float, Float>? {
             val label = texts.firstOrNull {
@@ -994,14 +1002,37 @@ class EndlessTowerRunner(
         tap(0.969f, 0.064f)
         delay(900)
 
-        // Cari NPC Vienna Lindra (Sundries Store) lewat OCR agar kebal terhadap rotasi kamera!
-        val worldHits = runOcrHits()
-        val npcPt = findSundriesNpcTapPoint(worldHits)
+        // 1. Lipat toolbar kanan-atas jika sedang terbuka penuh agar separuh kanan layar bersih
+        var worldHits = runOcrHits()
+        if (isTopRightToolbarExpanded(worldHits)) {
+            Log.d(TAG, "Toolbar kanan-atas terbuka -> lipat dulu sebelum cari Sundries Store")
+            tap(TOOLBAR_TOGGLE_X, TOOLBAR_TOGGLE_Y)
+            delay(700)
+            worldHits = runOcrHits()
+        }
+
+        // 2. Cari NPC Vienna Lindra (Sundries Store) lewat OCR; putar kamera 3D hingga 360° jika tertutup bukit
+        var npcPt = findSundriesNpcTapPoint(worldHits)
+        for (panTry in 0..3) {
+            if (npcPt != null || !isRunning()) break
+            if (panTry < 3) {
+                Log.d(TAG, "Sundries Store belum terlihat -> putar kamera 90° (ke-${panTry + 1}/3)")
+                swipe(0.32f, 0.35f, 0.62f, 0.35f, 350L)
+                delay(700)
+            } else {
+                Log.d(TAG, "Sundries Store masih tertutup -> tap tombol mata 3D (648, 547) untuk reset kamera")
+                tap(0.506f, 0.760f)
+                delay(900)
+            }
+            worldHits = runOcrHits()
+            npcPt = findSundriesNpcTapPoint(worldHits)
+        }
+
         if (npcPt != null) {
             Log.d(TAG, "Tap NPC Sundries Store via OCR di (${npcPt.first},${npcPt.second})")
             tap(npcPt.first, npcPt.second)
         } else {
-            Log.w(TAG, "Label Sundries Store tidak terlihat di OCR -> fallback tap (0.352, 0.535)")
+            Log.w(TAG, "Label Sundries Store tetap tidak terlihat setelah 360° -> fallback tap (0.352, 0.535)")
             tap(0.352f, 0.535f)
         }
         delay(1800)
