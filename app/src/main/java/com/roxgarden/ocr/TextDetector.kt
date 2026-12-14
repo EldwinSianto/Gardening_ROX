@@ -3,6 +3,7 @@ package com.roxgarden.ocr
 import android.graphics.Bitmap
 import android.graphics.PointF
 import ai.onnxruntime.*
+import com.roxgarden.core.OrtSessionConfig
 import java.nio.FloatBuffer
 import java.util.ArrayDeque
 import kotlin.math.*
@@ -179,21 +180,22 @@ class TextDetector(
 
         val (inputTensor, resizedWidth, resizedHeight) = preprocessImage(bitmap)
 
-        var output: OnnxTensor? = null
         try {
             val inputs = mapOf("x" to inputTensor)
-            output = session.run(inputs)[0] as OnnxTensor
-
-            postprocessDetection(
-                output = output,
-                originalWidth = originalWidth,
-                originalHeight = originalHeight,
-                resizedWidth = resizedWidth,
-                resizedHeight = resizedHeight,
-                handler = handler
-            )
+            OrtSessionConfig.createLowMemRunOptions().use { runOpts ->
+                session.run(inputs, runOpts).use { result ->
+                    val output = result[0] as OnnxTensor
+                    postprocessDetection(
+                        output = output,
+                        originalWidth = originalWidth,
+                        originalHeight = originalHeight,
+                        resizedWidth = resizedWidth,
+                        resizedHeight = resizedHeight,
+                        handler = handler
+                    )
+                }
+            }
         } finally {
-            output?.close()
             inputTensor.close()
         }
     }

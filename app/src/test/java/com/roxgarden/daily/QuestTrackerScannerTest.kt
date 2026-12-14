@@ -42,4 +42,15 @@ class QuestTrackerScannerTest {
     fun looksLikeNonQuestTab_returnsFalseForEmptyList() {
         assertFalse(QuestTrackerScanner.looksLikeNonQuestTab(emptyList()))
     }
+
+    @Test
+    fun trackerOcrRoi_enclosesTrackerBandAndSavesScreenArea() {
+        val roi = QuestTrackerScanner.TRACKER_OCR_ROI
+        assertTrue("leftFrac too far right", roi.leftFrac <= 0.03f)
+        assertTrue("rightFrac too far left", roi.rightFrac >= 0.26f)
+        assertTrue("topFrac too far down", roi.topFrac <= 0.20f)
+        assertTrue("bottomFrac too far up", roi.bottomFrac >= 0.62f)
+        val areaFrac = (roi.rightFrac - roi.leftFrac) * (roi.bottomFrac - roi.topFrac)
+        assertTrue("ROI area should be < 0.20 of full screen, was $areaFrac", areaFrac < 0.20f)
+    }
 }

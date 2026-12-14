@@ -71,6 +71,8 @@ class ScreenCapturer(
     private var fullResCache: Bitmap? = null
     private var capChmodDone = false
 
+    private val hudMaskPaint = Paint().apply { color = Color.BLACK }
+
     private var mediaProjection: MediaProjection? = null
     private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -360,15 +362,14 @@ class ScreenCapturer(
         if (!hudOn && floatRect == null) return
         try {
             val c = Canvas(b)
-            val paint = Paint().apply { color = Color.BLACK }
             if (hudOn) {
-                c.drawRect(0f, b.height * BotHud.MASK_Y, b.width * BotHud.MASK_X, b.height.toFloat(), paint)
+                c.drawRect(0f, b.height * BotHud.MASK_Y, b.width * BotHud.MASK_X, b.height.toFloat(), hudMaskPaint)
             }
             if (floatRect != null) {
                 c.drawRect(
                     b.width * floatRect[0], b.height * floatRect[1],
                     b.width * floatRect[2], b.height * floatRect[3],
-                    paint
+                    hudMaskPaint
                 )
             }
         } catch (t: Throwable) {

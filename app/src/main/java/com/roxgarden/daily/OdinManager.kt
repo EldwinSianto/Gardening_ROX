@@ -3,6 +3,7 @@ package com.roxgarden.daily
 import android.graphics.Bitmap
 import android.util.Log
 import com.roxgarden.ocr.OcrProcessor
+import com.roxgarden.ocr.OcrRoiSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -150,8 +151,34 @@ class OdinManager(
         // 3 menit agar perjalanan lintas map jauh (mis. Morroc → Ice Cave 2F) tidak terpotong di tengah jalan.
         private const val ARRIVE_MAX_WAIT_MS = 180_000L
         private const val ARRIVE_POLL_MS = 2500L
+        internal const val ARRIVE_POLL_PATHFINDING_MS = 4000L
         // 5 × 2.5s = 12.5 detik tanpa pathfinding, mencegah salah anggap tiba saat transisi loading map.
         private const val ARRIVE_IDLE_STREAK = 5
+
+        internal const val GO_BTN_YELLOW_RATIO = 0.30f
+        private val REC_HEADER_CHECK_ROI = OcrRoiSpec(
+            leftFrac = 0f, topFrac = 0f, rightFrac = 1f, bottomFrac = 0.20f,
+            scaleFactor = 1.0f, tag = "odin_rec_hdr"
+        )
+
+        /**
+         * Piksel tombol kuning-emas "Go" pada kartu Recommended Training Points
+         * (terukur di screenshot nyata: tombol asli yellowRatio ~0.77, latar/ikon palsu <=0.002).
+         */
+        internal fun isYellowGoButtonPixel(r: Int, g: Int, b: Int): Boolean =
+            r >= 200 && g >= 150 && b <= 110 && (r - b) >= 100 && (g - b) >= 60
+
+        /** True bila header atas layar masih menampilkan panel Recommended Training Points / Odin's Blessing. */
+        internal fun isRecommendedPanelHeaderText(joinedNorm: String): Boolean =
+            "recommended" in joinedNorm || "trainingpoint" in joinedNorm || "odinsblessing" in joinedNorm
+
+        /**
+         * Saat karakter terbukti sedang pathfinding (`sawPathfinding && idleStreak == 0`),
+         * longgarkan jeda poll ke 4 detik agar CPU travel turun ~38%; begitu pathfinding hilang
+         * (`idleStreak > 0`) kembali ke 2.5 detik supaya deteksi tiba tetap responsif.
+         */
+        internal fun nextArrivePollDelayMs(sawPathfinding: Boolean, idleStreak: Int): Long =
+            if (sawPathfinding && idleStreak == 0) ARRIVE_POLL_PATHFINDING_MS else ARRIVE_POLL_MS
 
         // Ambang stamina habis: aksi gardening ROX butuh minimal 10 stamina, jadi < 10
         // berarti stamina tidak cukup untuk berkebun dan bot bisa langsung membakar Odin.
@@ -304,6 +331,49 @@ class OdinManager(
         return true
     }
 
+    /** Rasio piksel kuning tombol Go di area kecil sekitar (cx, cy) via 1x bulk getPixels(). */
+    private fun yellowGoButtonRatio(screen: Bitmap, cx: Float, cy: Float): Float {
+        val w = screen.width; val h = screen.height
+        if (w <= 0 || h <= 0) return 0f
+        val halfW = (w * 0.022f).toInt().coerceAtLeast(12)
+        val halfH = (h * 0.022f).toInt().coerceAtLeast(8)
+        val x0 = (cx.toInt() - halfW).coerceIn(0, w - 1)
+        val x1 = (cx.toInt() + halfW).coerceIn(x0, w - 1)
+        val y0 = (cy.toInt() - halfH).coerceIn(0, h - 1)
+        val y1 = (cy.toInt() + halfH).coerceIn(y0, h - 1)
+        val rw = x1 - x0 + 1; val rh = y1 - y0 + 1
+        val pixels = IntArray(rw * rh)
+        screen.getPixels(pixels, 0, rw, x0, y0, rw, rh)
+        var yel = 0; var total = 0
+        var dy = 0
+        while (dy < rh) {
+            val rowOff = dy * rw
+            var dx = 0
+            while (dx < rw) {
+                val px = pixels[rowOff + dx]
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                if (isYellowGoButtonPixel(r, g, b)) yel++
+                total++
+                dx += 2
+            }
+            dy += 2
+        }
+        return if (total > 0) yel.toFloat() / total else 0f
+    }
+
+    /** Cek cepat (ROI header atas 20%) apakah panel Recommended Training Points masih terbuka. */
+    private fun isRecommendedPanelStillOpen(screen: Bitmap): Boolean {
+        val ocr = ocrProvider() ?: return false
+        return try {
+            val res = ocr.processRegion(screen, REC_HEADER_CHECK_ROI, includeAllConfidenceScores = true)
+            isRecommendedPanelHeaderText(norm(res.texts.joinToString(" ")))
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private suspend fun tapFirstRecommendedMonsterGo(slotIndex: Int = 0): Boolean {
         val ocr = ocrProvider()
         val screen = captureRetry() ?: return false
@@ -324,14 +394,20 @@ class OdinManager(
                     val r = res.boxes[i].boundingRect()
                     val cx = (r.left + r.right) / 2f
                     val cy = (r.top + r.bottom) / 2f
-                    if (cx in (w * 0.25f)..(w * 0.90f) && cy in (h * 0.22f)..(h * 0.85f)) {
-                        goCandidates.add(cx to cy)
+                    if (cx in (w * 0.25f)..(w * 0.90f) && cy in (h * 0.25f)..(h * 0.85f)) {
+                        val yel = yellowGoButtonRatio(screen, cx, cy)
+                        if (yel >= GO_BTN_YELLOW_RATIO) {
+                            goCandidates.add(cx to cy)
+                        } else {
+                            Log.d(TAG, "abaikan kandidat 'Go' non-tombol di (${cx.toInt()},${cy.toInt()}) yellow=${"%.2f".format(yel)}")
+                        }
                     }
                 }
                 panelOpen = !stillOnOdinOrDialog &&
                     (joined.contains("recommendedtrainingpoints") || goCandidates.isNotEmpty())
             }
         }
+        val fallbackYellowOk = yellowGoButtonRatio(screen, FIRST_GO_X * w, FIRST_GO_Y * h) >= GO_BTN_YELLOW_RATIO
         screen.recycle()
         // Urutkan kartu dari kiri-atas ke kanan-bawah sehingga slotIndex 0/1/2 konsisten.
         val sorted = goCandidates.sortedWith(compareBy({ (it.second / (h * 0.14f)).toInt() }, { it.first }))
@@ -340,12 +416,25 @@ class OdinManager(
             Log.w(TAG, "panel Recommended Training Points tidak terbuka (masih di panel induk/dialog)")
             return false
         }
+        if (goPos == null && !fallbackYellowOk) {
+            Log.w(TAG, "tidak ditemukan tombol kuning Go yang valid di panel Recommended Training Points")
+            return false
+        }
         val tx = goPos?.first ?: (FIRST_GO_X * w)
         val ty = goPos?.second ?: (FIRST_GO_Y * h)
-        Log.d(TAG, "tap Go monster rekomendasi #${slotIndex + 1} (ditemukan ${sorted.size} kartu) -> (${tx.toInt()},${ty.toInt()})")
-        hud("⚔ berangkat ke spot monster")
-        tap(tx, ty)
-        return true
+        val coordsSummary = sorted.joinToString(",") { "(${it.first.toInt()},${it.second.toInt()})" }
+        for (attempt in 1..2) {
+            Log.d(TAG, "tap Go monster rekomendasi #${slotIndex + 1} (ditemukan ${sorted.size} kartu [$coordsSummary], ke-$attempt/2) -> (${tx.toInt()},${ty.toInt()})")
+            hud("⚔ berangkat ke spot monster")
+            tap(tx, ty)
+            delay(1200)
+            val verifyShot = captureRetry() ?: return true
+            val stillOpen = try { isRecommendedPanelStillOpen(verifyShot) } finally { if (!verifyShot.isRecycled) verifyShot.recycle() }
+            if (!stillOpen) return true
+            if (attempt == 1) Log.w(TAG, "panel Recommended masih terbuka pasca tap Go (${tx.toInt()},${ty.toInt()}) -> coba ulang")
+        }
+        Log.w(TAG, "panel Recommended GAGAL tertutup setelah 2x tap Go -> batal berangkat agar tidak menyalakan auto-fight di kota/kebun")
+        return false
     }
 
     /** Cek popup Fly Wing dan tekan Use jika muncul setelah tap Go. */
@@ -476,7 +565,7 @@ class OdinManager(
         var idleStreak = 0
         var flyTapCount = 0
         while (System.currentTimeMillis() - startMs < ARRIVE_MAX_WAIT_MS) {
-            delay(ARRIVE_POLL_MS)
+            delay(nextArrivePollDelayMs(sawPathfinding, idleStreak))
             val shot = captureRetry() ?: continue
             var done = false
             try {

@@ -2,6 +2,7 @@ package com.roxgarden.ocr
 
 import android.graphics.Bitmap
 import ai.onnxruntime.*
+import com.roxgarden.core.OrtSessionConfig
 import java.nio.FloatBuffer
 import kotlin.math.*
 
@@ -88,7 +89,8 @@ class TextRecognizer(
             val end = min(start + BATCH_SIZE, sortedIndices.size)
             val batchIndices = sortedIndices.subList(start, end)
             val batchBitmaps = batchIndices.map { images[it] }
-            val batchResults = processBatch(batchBitmaps)
+            val isLastBatch = end >= sortedIndices.size
+            val batchResults = processBatch(batchBitmaps, shrinkArena = isLastBatch)
 
             batchIndices.forEachIndexed { idx, originalIndex ->
                 if (idx < batchResults.size) {
@@ -100,7 +102,7 @@ class TextRecognizer(
         return orderedResults
     }
 
-    private fun processBatch(batchImages: List<Bitmap>): List<RecognitionResult> {
+    private fun processBatch(batchImages: List<Bitmap>, shrinkArena: Boolean = true): List<RecognitionResult> {
         if (batchImages.isEmpty()) return emptyList()
 
         // Hitung rasio W/H maksimum murni dari gambar aktual dalam batch
@@ -128,11 +130,21 @@ class TextRecognizer(
         val shape = longArrayOf(batchSize.toLong(), 3, IMG_HEIGHT.toLong(), targetWidth.toLong())
 
         // Run inference + decode dengan penutupan resource terjamin
-        return runWithAutoClose(
-            { OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputArray), shape) },
-            { inputTensor -> session.run(mapOf(session.inputNames.first() to inputTensor)) },
-            { outputs -> decodeOutput(outputs[0] as OnnxTensor, batchSize, contentWidths, targetWidth) }
-        )
+        if (shrinkArena) {
+            return OrtSessionConfig.createLowMemRunOptions().use { runOpts ->
+                runWithAutoClose(
+                    { OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputArray), shape) },
+                    { inputTensor -> session.run(mapOf(session.inputNames.first() to inputTensor), runOpts) },
+                    { outputs -> decodeOutput(outputs[0] as OnnxTensor, batchSize, contentWidths, targetWidth) }
+                )
+            }
+        } else {
+            return runWithAutoClose(
+                { OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputArray), shape) },
+                { inputTensor -> session.run(mapOf(session.inputNames.first() to inputTensor)) },
+                { outputs -> decodeOutput(outputs[0] as OnnxTensor, batchSize, contentWidths, targetWidth) }
+            )
+        }
     }
 
     private fun preprocessImage(

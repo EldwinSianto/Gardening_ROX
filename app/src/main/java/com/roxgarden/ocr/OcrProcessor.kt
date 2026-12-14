@@ -161,7 +161,7 @@ class OcrProcessor(
     private val nativeClosed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val ortEnv = OrtEnvironment.getEnvironment()
-    private val sessionOptions = OrtSessionConfig.createLowCpuOptions()
+    private val sessionOptions = OrtSessionConfig.createLowCpuOptions(dynamicInputShape = true)
 
     // Sesi yang dipinjam dari OcrProcessor lain TIDAK boleh ditutup saat close() ini dipanggil.
     private val ownsDetectionSession: Boolean = sharedDetectionSession == null

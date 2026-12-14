@@ -215,6 +215,16 @@ class OdinManagerTest {
     }
 
     @Test
+    fun nextArrivePollDelayMs_slowsDownOnlyWhileActivelyPathfinding() {
+        // Tidak ada pathfinding → selalu 2.5 detik.
+        assertEquals(2500L, OdinManager.nextArrivePollDelayMs(sawPathfinding = false, idleStreak = 0))
+        // Sedang pathfinding dan idleStreak == 0 → 4 detik.
+        assertEquals(OdinManager.ARRIVE_POLL_PATHFINDING_MS, OdinManager.nextArrivePollDelayMs(sawPathfinding = true, idleStreak = 0))
+        // Pathfinding tapi idleStreak > 0 → kembali ke 2.5 detik.
+        assertEquals(2500L, OdinManager.nextArrivePollDelayMs(sawPathfinding = true, idleStreak = 1))
+    }
+
+    @Test
     fun shouldReadHuntHudOdin_readsFirstPollThenPeriodically() {
         // Poll pertama selalu dibaca, lalu setiap kelipatan everyN (default 4).
         assertTrue(OdinManager.shouldReadHuntHudOdin(1))
@@ -226,5 +236,20 @@ class OdinManagerTest {
         assertFalse(OdinManager.shouldReadHuntHudOdin(7))
         assertFalse(OdinManager.shouldReadHuntHudOdin(8))
         assertTrue(OdinManager.shouldReadHuntHudOdin(9))
+    }
+
+    @Test
+    fun isYellowGoButtonPixel_distinguishesGoldButtonFromCardBackground() {
+        assertTrue(OdinManager.isYellowGoButtonPixel(244, 193, 65))
+        assertFalse(OdinManager.isYellowGoButtonPixel(232, 231, 231))
+        assertFalse(OdinManager.isYellowGoButtonPixel(168, 187, 216))
+        assertFalse(OdinManager.isYellowGoButtonPixel(230, 50, 50))
+    }
+
+    @Test
+    fun isRecommendedPanelHeaderText_detectsOpenPanelHeader() {
+        assertTrue(OdinManager.isRecommendedPanelHeaderText("215030msodinsblessingre145hard"))
+        assertTrue(OdinManager.isRecommendedPanelHeaderText("recommendedtrainingpoints"))
+        assertFalse(OdinManager.isRecommendedPanelHeaderText("215132ms32847656740news"))
     }
 }

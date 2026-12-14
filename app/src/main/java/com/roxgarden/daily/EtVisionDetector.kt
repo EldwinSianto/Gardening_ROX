@@ -507,6 +507,7 @@ class EtVisionDetector private constructor(
         val scaled = Bitmap.createScaledBitmap(bitmap, spec.scaledW, spec.scaledH, true)
         var inputTensor: OnnxTensor? = null
         var result: OrtSession.Result? = null
+        var runOpts: OrtSession.RunOptions? = null
         return try {
             // Letterbox manual: isi data dengan warna padding abu-abu (114/255),
             // lalu sebar pixel dari bitmap yang sudah di-scale ke posisi letterbox.
@@ -537,7 +538,8 @@ class EtVisionDetector private constructor(
                 FloatBuffer.wrap(data),
                 longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
             )
-            result = session.run(mapOf(inputName to inputTensor))
+            runOpts = OrtSessionConfig.createLowMemRunOptions()
+            result = session.run(mapOf(inputName to inputTensor), runOpts)
 
             // Decode output0 (YOLO detection head) dari flat FloatArray
             @Suppress("UNCHECKED_CAST")
@@ -573,6 +575,7 @@ class EtVisionDetector private constructor(
         } finally {
             try { result?.close() } catch (_: Throwable) {}
             try { inputTensor?.close() } catch (_: Throwable) {}
+            runCatching { runOpts?.close() }
             if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
         }
     }

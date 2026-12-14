@@ -442,6 +442,7 @@ class RoxUiDetector private constructor(
         val scaled = Bitmap.createScaledBitmap(bitmap, spec.scaledW, spec.scaledH, true)
         var inputTensor: OnnxTensor? = null
         var result: OrtSession.Result? = null
+        var runOpts: OrtSession.RunOptions? = null
         try {
             // Optimasi preprocessing: hindari alokasi Bitmap 640x640 + Canvas, langsung scatter-normalize
             val plane = INPUT_SIZE * INPUT_SIZE
@@ -470,7 +471,8 @@ class RoxUiDetector private constructor(
                 FloatBuffer.wrap(data),
                 longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
             )
-            result = session.run(mapOf(inputName to inputTensor))
+            runOpts = OrtSessionConfig.createLowMemRunOptions()
+            result = session.run(mapOf(inputName to inputTensor), runOpts)
             // Optimasi: hindari konversi ke Array<Array<FloatArray>> yang alokasi jutaan objek
             val tensor = result[0] as OnnxTensor
             val shape = tensor.info.shape
@@ -496,6 +498,7 @@ class RoxUiDetector private constructor(
         } finally {
             try { result?.close() } catch (_: Throwable) {}
             try { inputTensor?.close() } catch (_: Throwable) {}
+            runCatching { runOpts?.close() }
             if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
         }
     }

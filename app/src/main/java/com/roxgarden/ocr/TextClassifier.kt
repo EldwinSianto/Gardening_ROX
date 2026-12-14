@@ -3,6 +3,7 @@ package com.roxgarden.ocr
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import ai.onnxruntime.*
+import com.roxgarden.core.OrtSessionConfig
 import java.nio.FloatBuffer
 import kotlin.math.ceil
 
@@ -29,8 +30,9 @@ class TextClassifier(
         for (i in images.indices step BATCH_SIZE) {
             val batchEnd = minOf(i + BATCH_SIZE, images.size)
             val batch = images.subList(i, batchEnd)
+            val isLastBatch = batchEnd >= images.size
 
-            val rotationFlags = classifyBatch(batch)
+            val rotationFlags = classifyBatch(batch, shrinkArena = isLastBatch)
 
             // Apply rotations
             for (j in batch.indices) {
@@ -50,7 +52,7 @@ class TextClassifier(
         return results
     }
 
-    private fun classifyBatch(batchImages: List<Bitmap>): List<Boolean> {
+    private fun classifyBatch(batchImages: List<Bitmap>, shrinkArena: Boolean = true): List<Boolean> {
         if (batchImages.isEmpty()) return emptyList()
 
         val batchSize = batchImages.size
@@ -65,11 +67,21 @@ class TextClassifier(
         val shape = longArrayOf(batchSize.toLong(), 3, IMG_HEIGHT.toLong(), IMG_WIDTH.toLong())
 
         // Run inference + decode dengan penutupan resource terjamin
-        return TextRecognizer.runWithAutoClose(
-            { OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputArray), shape) },
-            { inputTensor -> session.run(mapOf(session.inputNames.first() to inputTensor)) },
-            { outputs -> decodeOutput(outputs[0] as OnnxTensor, batchSize) }
-        )
+        if (shrinkArena) {
+            return OrtSessionConfig.createLowMemRunOptions().use { runOpts ->
+                TextRecognizer.runWithAutoClose(
+                    { OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputArray), shape) },
+                    { inputTensor -> session.run(mapOf(session.inputNames.first() to inputTensor), runOpts) },
+                    { outputs -> decodeOutput(outputs[0] as OnnxTensor, batchSize) }
+                )
+            }
+        } else {
+            return TextRecognizer.runWithAutoClose(
+                { OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputArray), shape) },
+                { inputTensor -> session.run(mapOf(session.inputNames.first() to inputTensor)) },
+                { outputs -> decodeOutput(outputs[0] as OnnxTensor, batchSize) }
+            )
+        }
     }
 
     private fun preprocessImage(

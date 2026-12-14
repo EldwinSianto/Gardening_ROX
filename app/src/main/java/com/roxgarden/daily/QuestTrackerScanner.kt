@@ -2,6 +2,7 @@ package com.roxgarden.daily
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.roxgarden.ocr.OcrRoiSpec
 import com.roxgarden.vision.RoxUiClass
 import com.roxgarden.vision.RoxUiDetector
 import kotlinx.coroutines.delay
@@ -38,6 +39,15 @@ internal class QuestTrackerScanner(
         // 0.62 (=446px) bukan lebih rendah: area entry tracker berakhir ~y=440, dan di
         // bawahnya ada JOYSTICK ANALOG (lingkaran x 120..300, y 480..660 kanonik).
         private const val TRACKER_Y_MAX = 0.62f
+        // ROI OCR khusus kolom quest tracker kiri (+padding 2-3%) agar tidak scan full-screen 1280x720.
+        internal val TRACKER_OCR_ROI = OcrRoiSpec(
+            leftFrac = (TRACKER_X_MIN - 0.02f).coerceAtLeast(0f),
+            topFrac = (TRACKER_Y_MIN - 0.02f).coerceAtLeast(0f),
+            rightFrac = (TRACKER_X_MAX + 0.03f).coerceAtMost(1f),
+            bottomFrac = (TRACKER_Y_MAX + 0.02f).coerceAtMost(1f),
+            scaleFactor = 1.0f,
+            tag = "quest_tracker"
+        )
         // Scroll BERHENTI karena daftar terbukti mentok (teks tracker tidak berubah lagi),
         // bukan karena hitungan. Batas tetap sudah dua kali salah tebak: 4 scroll baru
         // sampai kategori [Favor], dan panjang daftar berbeda-beda tiap akun/hari.
@@ -206,7 +216,7 @@ internal class QuestTrackerScanner(
         val w = screen.width.toFloat(); val h = screen.height.toFloat()
         lastScreenW = w; lastScreenH = h
         val res = try {
-            ocr.processImage(screen, includeAllConfidenceScores = true)
+            ocr.processRegion(screen, TRACKER_OCR_ROI, includeAllConfidenceScores = true)
         } catch (t: Throwable) {
             Log.e(TAG, "OCR tracker error: ${t.message}"); screen.recycle()
             return empty

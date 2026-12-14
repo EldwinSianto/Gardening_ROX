@@ -452,4 +452,12 @@ class OcrResourceAndModelTest {
         assertEquals(1, minY)
         assertEquals(3, maxY)
     }
+
+    @Test
+    fun ortSessionConfig_dynamicShapeDisablesMemoryPatternAndConfigConstants() {
+        assertFalse(OrtSessionConfig.shouldEnableMemoryPattern(dynamicInputShape = true))
+        assertTrue(OrtSessionConfig.shouldEnableMemoryPattern(dynamicInputShape = false))
+        assertEquals("cpu:0", OrtSessionConfig.ARENA_SHRINKAGE_CPU)
+        assertEquals("1", OrtSessionConfig.DENORMAL_AS_ZERO_ON)
+    }
 }
