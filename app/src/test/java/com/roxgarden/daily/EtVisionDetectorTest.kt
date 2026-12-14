@@ -123,4 +123,62 @@ class EtVisionDetectorTest {
         assertTrue("Expected heading to steer gently right into bridge center, got ${heading!!.first}", heading.first >= 0f)
         assertTrue("Expected forward heading ny < 0, got ${heading.second}", heading.second < 0f)
     }
+
+    @Test
+    fun decodeYoloOutputFlat_matches2dDecodeAndMaskProbabilityAtFlat() {
+        val spec = EtVisionDetector.computeLetterbox(1280, 720, 640)
+        val channels = 4 + EtVisionDetector.NUM_CLASSES + EtVisionDetector.NUM_MASK_COEFFS
+        val anchors = 3
+        // Layout flat: flat[ch * anchors + a]
+        val flat = FloatArray(channels * anchors)
+
+        // Anchor 0: PORTAL tepat di tengah layar (640, 360) -> letterbox (320, 320), size 40x20
+        flat[0 * anchors + 0] = 320f
+        flat[1 * anchors + 0] = 320f
+        flat[2 * anchors + 0] = 40f
+        flat[3 * anchors + 0] = 20f
+        flat[(4 + EtVisionClass.PORTAL.id) * anchors + 0] = 0.92f
+
+        // Anchor 1: PORTAL duplikat overlap tinggi dengan Anchor 0 (confidence lebih rendah -> terbuang NMS)
+        flat[0 * anchors + 1] = 322f
+        flat[1 * anchors + 1] = 321f
+        flat[2 * anchors + 1] = 40f
+        flat[3 * anchors + 1] = 20f
+        flat[(4 + EtVisionClass.PORTAL.id) * anchors + 1] = 0.70f
+
+        // Anchor 2: NPC_MERCHANT di kanan layar (960, 360) -> letterbox (480, 320)
+        flat[0 * anchors + 2] = 480f
+        flat[1 * anchors + 2] = 320f
+        flat[2 * anchors + 2] = 32f
+        flat[3 * anchors + 2] = 60f
+        flat[(4 + EtVisionClass.NPC_MERCHANT.id) * anchors + 2] = 0.85f
+
+        val dets = EtVisionDetector.decodeYoloOutputFlat(flat, channels, anchors, 1280, 720, spec)
+        assertEquals(2, dets.size)
+
+        assertEquals(EtVisionClass.PORTAL, dets[0].cls)
+        assertEquals(0.50f, dets[0].cxFrac, 0.005f)
+        assertEquals(0.50f, dets[0].cyFrac, 0.005f)
+
+        assertEquals(EtVisionClass.NPC_MERCHANT, dets[1].cls)
+        assertEquals(0.75f, dets[1].cxFrac, 0.005f)
+        assertEquals(0.50f, dets[1].cyFrac, 0.005f)
+
+        // Prototipe flat: aktifkan prototipe #0 positif di tengah (80, 80)
+        val protosFlat = FloatArray(32 * 160 * 160)
+        protosFlat[(0 * 160 + 80) * 160 + 80] = 4.0f
+        val coeffs = FloatArray(32).apply { this[0] = 1.0f }
+        val det = EtVisionDetection(EtVisionClass.WALKABLE_FLOOR, 0.9f, 0.2f, 0.2f, 0.8f, 0.8f, coeffs)
+
+        val probCenter = EtVisionDetector.maskProbabilityAtFlat(det, protosFlat, 32, 160, 160, 1280, 720, spec, 0.5f, 0.5f)
+        val probCorner = EtVisionDetector.maskProbabilityAtFlat(det, protosFlat, 32, 160, 160, 1280, 720, spec, 0.05f, 0.05f)
+        assertTrue(probCenter > 0.95f)
+        assertEquals(0.5f, probCorner, 0.001f)
+
+        // EtVisionFrameResult dengan protos flat: isWalkableAt harus konsisten
+        val floorDet = EtVisionDetection(EtVisionClass.WALKABLE_FLOOR, 0.95f, 0.25f, 0.40f, 0.75f, 0.95f, coeffs)
+        val frame = EtVisionFrameResult(listOf(floorDet), emptyArray(), 1280, 720, spec, protosFlat, 32, 160, 160)
+        assertTrue(frame.isWalkableAt(0.5f, 0.5f))
+        assertFalse(frame.isWalkableAt(0.05f, 0.5f))
+    }
 }

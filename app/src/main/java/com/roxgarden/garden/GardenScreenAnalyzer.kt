@@ -36,7 +36,8 @@ class GardenScreenAnalyzer(
     private val setLastStaminaHudCheckMs: (Long) -> Unit,
     private val onHudOdinRead: (odin: Int, nowMs: Long) -> Unit,
     private val onHudStaminaRead: (cur: Int, max: Int) -> Unit,
-    private val onHud: (String) -> Unit
+    private val onHud: (String) -> Unit,
+    private val enableFastPathAudit: Boolean = false
 ) {
 
     enum class GardeningMode { BOTH, G1_ONLY, G2_ONLY }
@@ -103,6 +104,10 @@ class GardenScreenAnalyzer(
     }
 
     fun auditFastPath(shot: Bitmap) {
+        if (!enableFastPathAudit) {
+            if (!shot.isRecycled) shot.recycle()
+            return
+        }
         auditFastPathCount++
         if (!shouldSampleAudit(auditFastPathCount)) {
             if (!shot.isRecycled) shot.recycle()

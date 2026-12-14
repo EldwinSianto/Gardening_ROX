@@ -31,6 +31,7 @@ import com.roxgarden.ocr.ModelManager
 import com.roxgarden.garden.GardenScreenAnalyzer.GameStatus
 import com.roxgarden.garden.GardenScreenAnalyzer.GardeningMode
 import com.roxgarden.garden.GardenScreenAnalyzer.StatusType
+import com.roxgarden.ocr.CropCollectorConfig
 import com.roxgarden.ocr.OcrCropCollector
 import com.roxgarden.ocr.OcrProcessor
 import com.roxgarden.ocr.TextBox
@@ -465,7 +466,27 @@ class GardenService : AccessibilityService() {
     ) = jobCoordinator.startCocMission(merchantGroup, maxOrders)
 
     // ── ENDLESS TOWER (fitur terpisah, bisa dibuang) ───────────────────────
-    private val etVisionDetector by lazy { EtVisionDetector.tryCreate(this) }
+    private val etVisionLock = Any()
+    @Volatile private var etVisionDetector: EtVisionDetector? = null
+    @Volatile private var etVisionInitAttempted = false
+
+    private fun getOrCreateEtVisionDetector(): EtVisionDetector? {
+        etVisionDetector?.let { return it }
+        if (etVisionInitAttempted) return null
+        return synchronized(etVisionLock) {
+            etVisionDetector?.let { return@synchronized it }
+            if (etVisionInitAttempted) return@synchronized null
+            etVisionInitAttempted = true
+            EtVisionDetector.tryCreate(this).also { etVisionDetector = it }
+        }
+    }
+
+    private fun takeEtVisionDetectorForClose(): EtVisionDetector? = synchronized(etVisionLock) {
+        val det = etVisionDetector
+        etVisionDetector = null
+        etVisionInitAttempted = false
+        det
+    }
     private val endlessTowerRunner by lazy {
         EndlessTowerRunner(
             capture = { captureScreen() },
@@ -486,7 +507,7 @@ class GardenService : AccessibilityService() {
             markActivity = { markGardenActivity() },
             ensureAutoFightOn = { odinManager.ensureAutoFightOn() },
             ensureAutoFightOff = { odinManager.ensureAutoFightOff() },
-            visionDetector = { etVisionDetector },
+            visionDetector = { getOrCreateEtVisionDetector() },
             isRunning = { isRunning }
         )
     }
@@ -801,11 +822,14 @@ class GardenService : AccessibilityService() {
                 Log.d(TAG, "Initializing RapidOCR...")
                 val mm = ModelManager(applicationContext)
                 val modelFiles = mm.ensureModels()
-                val cropCollector = OcrCropCollector.forAndroid(applicationContext)
+                // Set enabled = true hanya saat mengumpulkan crop OCR baru untuk training.
+                val cropCollector = OcrCropCollector.forAndroid(applicationContext, CropCollectorConfig(enabled = false))
                 val baseOcr = OcrProcessor(
                     context = applicationContext,
                     modelFiles = modelFiles,
-                    cropCollector = cropCollector
+                    useAngleClassification = false,
+                    cropCollector = cropCollector,
+                    buildCharacters = false
                 )
                 ocrProcessor = baseOcr
                 // OCR khusus captcha — berbagi sesi det+cls dari OCR utama (hemat RAM ~20-40 MB),
@@ -905,14 +929,16 @@ class GardenService : AccessibilityService() {
         val capOcr = captchaOcrProcessor
         val baseOcr = ocrProcessor
         val uiDet = roxUiDetector
+        val etDet = takeEtVisionDetectorForClose()
         ocrProcessor = null; captchaOcrProcessor = null; roxUiDetector = null; ocrReady = false
-        if (capOcr != null || baseOcr != null || uiDet != null) {
+        if (capOcr != null || baseOcr != null || uiDet != null || etDet != null) {
             CoroutineScope(Dispatchers.IO).launch {
                 // Tutup peminjam sesi (captcha) dulu, baru pemilik (base) dan UI detector.
                 // close() menunggu OrtSession.run() yang masih berjalan via writeLock tanpa memblokir main thread.
                 runCatching { capOcr?.close() }
                 runCatching { baseOcr?.close() }
                 runCatching { uiDet?.close() }
+                runCatching { etDet?.close() }
             }
         }
         stopForeground(true)
@@ -1124,10 +1150,18 @@ class GardenService : AccessibilityService() {
         // service mati (dan `su` yatim tetap memegang fd).
         screenCapturer.destroy()
         rootTouch.close()
+        val capOcr = captchaOcrProcessor
+        val baseOcr = ocrProcessor
         val uiDet = roxUiDetector
-        roxUiDetector = null
-        if (uiDet != null) {
-            CoroutineScope(Dispatchers.IO).launch { runCatching { uiDet.close() } }
+        val etDet = takeEtVisionDetectorForClose()
+        ocrProcessor = null; captchaOcrProcessor = null; roxUiDetector = null; ocrReady = false
+        if (capOcr != null || baseOcr != null || uiDet != null || etDet != null) {
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { capOcr?.close() }
+                runCatching { baseOcr?.close() }
+                runCatching { uiDet?.close() }
+                runCatching { etDet?.close() }
+            }
         }
         super.onDestroy()
     }

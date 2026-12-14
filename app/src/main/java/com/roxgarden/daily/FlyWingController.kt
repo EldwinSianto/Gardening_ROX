@@ -2,6 +2,7 @@ package com.roxgarden.daily
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.roxgarden.ocr.OcrRoiSpec
 import com.roxgarden.vision.RoxUiClass
 import com.roxgarden.vision.RoxUiDetector
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +64,26 @@ internal class FlyWingController(
         private const val WING_APPEAR_TIMEOUT_MS = 1500L
         // Batas menunggu popup tertutup sesudah Use ditekan = bukti tap kena sasaran.
         private const val WING_GONE_TIMEOUT_MS = 1200L
+        // Jalankan fallback YOLO hanya berkala di dalam poll 60ms agar tidak memicu
+        // 10-15× inferensi YOLO 640×640 berturut-turut saat popup belum muncul.
+        internal const val YOLO_FALLBACK_POLL_EVERY = 6
+
+        /**
+         * Tentukan apakah poll Fly Wing ke-[pollNumber] boleh memakai fallback YOLO.
+         * Template matching (~20ms) selalu jalan tiap poll; YOLO hanya di single-shot
+         * (`timeoutMs <= 0`), setiap kelipatan [everyN], atau mendekati akhir timeout.
+         */
+        internal fun shouldRunYoloOnPoll(
+            pollNumber: Int,
+            elapsedMs: Long,
+            timeoutMs: Long,
+            everyN: Int = YOLO_FALLBACK_POLL_EVERY
+        ): Boolean {
+            if (pollNumber <= 0) return false
+            if (timeoutMs <= 0L) return true
+            if (everyN > 0 && pollNumber % everyN == 0) return true
+            return elapsedMs + WING_POLL_MS * 2 >= timeoutMs
+        }
     }
 
     /**
@@ -91,8 +112,21 @@ internal class FlyWingController(
         val ocr = ocrProvider() ?: return null
         val screen = captureStable(1800L) ?: return null
         val w = screen.width.toFloat(); val h = screen.height.toFloat()
+        // ROI OCR: hanya area dialog tengah — pangkas >55% piksel,
+        // kecualikan chat/minimap/left tracker, tetap cover kedua modal.
         val res = try {
-            ocr.processImage(screen, includeAllConfidenceScores = true)
+            ocr.processRegion(
+                screen,
+                OcrRoiSpec(
+                    leftFrac = 0.22f,
+                    topFrac = 0.22f,
+                    rightFrac = 0.85f,
+                    bottomFrac = 0.80f,
+                    scaleFactor = 1.0f,
+                    tag = "wing_dialog"
+                ),
+                includeAllConfidenceScores = true
+            )
         } catch (t: Throwable) {
             Log.e(TAG, "OCR wing error: ${t.message}"); screen.recycle(); return null
         }
@@ -130,8 +164,20 @@ internal class FlyWingController(
         val ocr = ocrProvider() ?: return null
         val screen = captureStable(1800L) ?: return null
         val w = screen.width.toFloat(); val h = screen.height.toFloat()
+        // ROI OCR: hanya area rect yang diminta, pangkas piksel yang tidak relevan.
         val res = try {
-            ocr.processImage(screen, includeAllConfidenceScores = true)
+            ocr.processRegion(
+                screen,
+                OcrRoiSpec(
+                    leftFrac = (rect[0] - 0.02f).coerceAtLeast(0f),
+                    topFrac = (rect[1] - 0.02f).coerceAtLeast(0f),
+                    rightFrac = (rect[2] + 0.02f).coerceAtMost(1f),
+                    bottomFrac = (rect[3] + 0.02f).coerceAtMost(1f),
+                    scaleFactor = 1.5f,
+                    tag = "any_rect"
+                ),
+                includeAllConfidenceScores = true
+            )
         } catch (t: Throwable) {
             Log.e(TAG, "OCR rect error: ${t.message}"); screen.recycle(); return null
         }
@@ -179,13 +225,13 @@ internal class FlyWingController(
     @Volatile internal var flyUseX = 0.675f * 1280f
     @Volatile internal var flyUseY = 0.579f * 720f
 
-    /** Satu capture + template match (dan fallback YOLO pada frame yang sama), TANPA captureStable. Inti dari poll. */
-    suspend fun flyWingIconNow(): Pair<Float, Float>? {
+    /** Satu capture + template match (dan fallback YOLO opsional pada frame yang sama), TANPA captureStable. */
+    private suspend fun detectFlyWingNow(allowYolo: Boolean): Pair<Pair<Float, Float>, Boolean>? {
         // Capture gagal = anggap belum ada; poll berikutnya yang mengulang, bukan retry di sini.
         val screen = capture() ?: return null
         val sw = screen.width.toFloat(); val sh = screen.height.toFloat()
         val tmpl = getTemplate("map_icons/fly_wing.png")
-        val pos = try {
+        return try {
             val tmplHit = if (tmpl != null) {
                 withContext(Dispatchers.Default) {
                     findTemplate(screen, tmpl, FLY_WING_RECT, FLY_WING_THRESHOLD)
@@ -194,22 +240,31 @@ internal class FlyWingController(
                 null
             }
             if (tmplHit != null) {
-                tmplHit
-            } else {
+                tmplHit to false
+            } else if (allowYolo) {
                 val yoloHit = uiDetectorProvider()?.detectFrame(screen)?.best(RoxUiClass.FLY_WING_POPUP, 0.55f)
                 if (yoloHit != null) {
                     val center = yoloHit.centerPx(sw, sh)
                     Log.d(TAG, "YOLO fly_wing_popup (conf=${"%.2f".format(yoloHit.confidence)}) di (${center.first.toInt()},${center.second.toInt()})")
-                    center
+                    center to true
                 } else {
                     null
                 }
+            } else {
+                null
             }
         } finally {
             screen.recycle()
         }
-        return pos
     }
+
+    /** Satu capture + template match (dan fallback YOLO pada frame yang sama), TANPA captureStable. Inti dari poll. */
+    suspend fun flyWingIconNow(allowYolo: Boolean = true): Pair<Float, Float>? =
+        detectFlyWingNow(allowYolo)?.first
+
+    // Catat apakah deteksi Fly Wing terakhir berasal dari fallback YOLO (bukan template)
+    // supaya flyWingGone() tahu apakah perlu verifikasi YOLO atau cukup template saja.
+    @Volatile private var lastDetectedViaYolo = false
 
     /**
      * Tunggu popup Fly Wing muncul. timeoutMs = 0 berarti "cek sekali, jangan menunggu" —
@@ -221,7 +276,11 @@ internal class FlyWingController(
         var polls = 0
         while (true) {
             polls++
-            if (flyWingIconNow() != null) {
+            val elapsed = System.currentTimeMillis() - start
+            val allowYolo = shouldRunYoloOnPoll(polls, elapsed, timeoutMs)
+            val hit = detectFlyWingNow(allowYolo)
+            if (hit != null) {
+                lastDetectedViaYolo = hit.second
                 if (timeoutMs > 0) Log.d(TAG,
                     "Fly Wing muncul setelah ${System.currentTimeMillis() - start}ms ($polls poll)")
                 return true
@@ -242,17 +301,17 @@ internal class FlyWingController(
     suspend fun tapFlyWingNow(): Boolean {
         if (flyUseX <= 0f) return false
         tap(flyUseX, flyUseY)
-        val gone = flyWingGone()
+        val gone = flyWingGone(verifyWithYolo = lastDetectedViaYolo)
         Log.d(TAG, "tap Use seketika (${flyUseX.toInt()},${flyUseY.toInt()}) -> " +
             if (gone) "popup tertutup" else "popup MASIH ada")
         return gone
     }
 
     /** Popup sudah tertutup? Inilah bukti tap "Use" benar-benar mengenai sasaran. */
-    private suspend fun flyWingGone(): Boolean {
+    private suspend fun flyWingGone(verifyWithYolo: Boolean = false): Boolean {
         val start = System.currentTimeMillis()
         while (System.currentTimeMillis() - start < WING_GONE_TIMEOUT_MS) {
-            if (flyWingIconNow() == null) return true
+            if (flyWingIconNow(allowYolo = verifyWithYolo) == null) return true
             delay(WING_POLL_MS)
         }
         return false
@@ -270,7 +329,7 @@ internal class FlyWingController(
 
         if (flyUseX > 0f) {
             tap(flyUseX, flyUseY)
-            if (flyWingGone()) {
+            if (flyWingGone(verifyWithYolo = lastDetectedViaYolo)) {
                 Log.d(TAG, "tap Use Fly Wing lewat koordinat tersimpan -> popup tertutup")
                 return true
             }

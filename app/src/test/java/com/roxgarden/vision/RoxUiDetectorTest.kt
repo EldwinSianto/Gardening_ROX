@@ -183,4 +183,35 @@ class RoxUiDetectorTest {
         worker.join(1000)
         closer.join(1000)
     }
+
+    @Test
+    fun `decodeYoloOutputFlat matches 2D decodeYoloOutput identically`() {
+        val spec = RoxUiDetector.computeLetterbox(1280, 720, 640)
+        // 22 channels (4 bbox + 18 classes), 4 anchors -> flat layout: flat[ch * 4 + a]
+        val flat = FloatArray(22 * 4)
+
+        // Anchor 0: CARNIVAL_ICON (id=2) sekitar tengah layar (896, 44) => letterbox (448, 162), size 40x32
+        flat[0 * 4 + 0] = 448f; flat[1 * 4 + 0] = 162f; flat[2 * 4 + 0] = 40f; flat[3 * 4 + 0] = 32f
+        flat[(4 + RoxUiClass.CARNIVAL_ICON.id) * 4 + 0] = 0.91f
+
+        // Anchor 1: CARNIVAL_ICON overlap (confidence lebih rendah) -> ditekan oleh NMS
+        flat[0 * 4 + 1] = 450f; flat[1 * 4 + 1] = 163f; flat[2 * 4 + 1] = 40f; flat[3 * 4 + 1] = 32f
+        flat[(4 + RoxUiClass.CARNIVAL_ICON.id) * 4 + 1] = 0.72f
+
+        // Anchor 2: CLOSE_X_BTN (id=16) di box yang sama -> tidak ditekan karena NMS per-kelas
+        flat[0 * 4 + 2] = 448f; flat[1 * 4 + 2] = 162f; flat[2 * 4 + 2] = 40f; flat[3 * 4 + 2] = 32f
+        flat[(4 + RoxUiClass.CLOSE_X_BTN.id) * 4 + 2] = 0.85f
+
+        // Anchor 3: di bawah ambang -> diabaikan
+        flat[0 * 4 + 3] = 200f; flat[1 * 4 + 3] = 200f; flat[2 * 4 + 3] = 30f; flat[3 * 4 + 3] = 30f
+        flat[(4 + RoxUiClass.LIFE_ICON.id) * 4 + 3] = 0.25f
+
+        val dets = RoxUiDetector.decodeYoloOutputFlat(flat, 22, 4, 1280, 720, spec, confThreshold = 0.35f)
+        assertEquals(2, dets.size)
+        assertEquals(RoxUiClass.CARNIVAL_ICON, dets[0].cls)
+        assertEquals(0.91f, dets[0].confidence, 1e-4f)
+        assertEquals(896f / 1280f, dets[0].cxFrac, 1e-3f)
+        assertEquals(44f / 720f, dets[0].cyFrac, 1e-3f)
+        assertEquals(RoxUiClass.CLOSE_X_BTN, dets[1].cls)
+    }
 }

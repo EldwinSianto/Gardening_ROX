@@ -112,6 +112,23 @@ class OdinManager(
 
         // Parameter pemantauan pembakaran Odin di spot monster:
         private const val BURN_POLL_MS = 8_000L
+        // Pada mode AFK huntMonsters, angka Odin hanya ditampilkan di HUD (bukan kondisi stop),
+        // jadi cukup OCR HUD kiri-atas tiap 4 poll (~32 detik) alih-alih tiap 8 detik.
+        internal const val HUNT_ODIN_OCR_EVERY = 4
+
+        /**
+         * Saat bar HP hijau HUD terlihat (`hasHudHpBar == true`), karakter terbukti hidup sehingga
+         * OCR pojok kanan-bawah untuk mencari overlay Valkyrie "Resurrect" tidak perlu dijalankan.
+         */
+        internal fun shouldCheckDeathResurrectOcr(hasHudHpBar: Boolean): Boolean = !hasHudHpBar
+
+        /**
+         * Pada AFK huntMonsters, baca angka Odin kiri-atas pada poll pertama lalu berkala setiap [everyN] poll.
+         */
+        internal fun shouldReadHuntHudOdin(
+            pollNumber: Int,
+            everyN: Int = HUNT_ODIN_OCR_EVERY
+        ): Boolean = pollNumber <= 1 || (everyN > 0 && (pollNumber - 1) % everyN == 0)
         private const val BURN_MAX_DURATION_MS = 30 * 60_000L   // pagar keras 30 menit
         // Maksimal stamina 2000 -> membakar ~1950 Odin berarti stamina penuh lagi.
         private const val STAMINA_FULL_BURN = 1950
@@ -726,7 +743,8 @@ class OdinManager(
                         continue
                     }
                     try {
-                        onHud = UiScreenGraph.hasHudHpBar(shot) || UiScreenGraph.isLoadingOrDarkScreen(shot)
+                        val hasHpBar = UiScreenGraph.hasHudHpBar(shot)
+                        onHud = hasHpBar || UiScreenGraph.isLoadingOrDarkScreen(shot)
                         val flyTmpl = getFlyWingTemplate()
                         val flyHit = if (flyTmpl != null) {
                             findTemplate(shot, flyTmpl, FLY_WING_RECT, FLY_WING_THRESHOLD)
@@ -737,7 +755,7 @@ class OdinManager(
                             delay(D_TRANSPORT)
                         }
                         autoRatio = autoFightCyanRatio(shot)
-                        deathPos = findDeathResurrect(shot)
+                        deathPos = if (shouldCheckDeathResurrectOcr(hasHpBar)) findDeathResurrect(shot) else null
                         readTopLeftHudFromBitmap(shot).odin
                     } finally {
                         if (!shot.isRecycled) shot.recycle()
@@ -918,6 +936,8 @@ class OdinManager(
         setAutoFight(wantOn = true)
         val endAtMs = System.currentTimeMillis() + durationMs.coerceAtLeast(30_000L)
         var offHudStreak = 0
+        var pollCount = 0
+        var lastKnownOdin: Int? = null
 
         try {
             while (System.currentTimeMillis() < endAtMs && !shouldStop()) {
@@ -929,9 +949,10 @@ class OdinManager(
                     continue
                 }
 
+                pollCount++
                 val shot = captureRetry()
                 var autoRatio: Float? = null
-                var curOdin: Int? = null
+                var curOdin: Int? = lastKnownOdin
                 var deathPos: Pair<Float, Float>? = null
                 var onHud = true
                 if (shot != null) {
@@ -941,7 +962,8 @@ class OdinManager(
                         continue
                     }
                     try {
-                        onHud = UiScreenGraph.hasHudHpBar(shot) || UiScreenGraph.isLoadingOrDarkScreen(shot)
+                        val hasHpBar = UiScreenGraph.hasHudHpBar(shot)
+                        onHud = hasHpBar || UiScreenGraph.isLoadingOrDarkScreen(shot)
                         val flyTmpl = getFlyWingTemplate()
                         val flyHit = if (flyTmpl != null) {
                             findTemplate(shot, flyTmpl, FLY_WING_RECT, FLY_WING_THRESHOLD)
@@ -952,8 +974,13 @@ class OdinManager(
                             delay(D_TRANSPORT)
                         }
                         autoRatio = autoFightCyanRatio(shot)
-                        deathPos = findDeathResurrect(shot)
-                        curOdin = readTopLeftHudFromBitmap(shot).odin
+                        deathPos = if (shouldCheckDeathResurrectOcr(hasHpBar)) findDeathResurrect(shot) else null
+                        if (shouldReadHuntHudOdin(pollCount)) {
+                            readTopLeftHudFromBitmap(shot).odin?.let {
+                                lastKnownOdin = it
+                                curOdin = it
+                            }
+                        }
                     } finally {
                         if (!shot.isRecycled) shot.recycle()
                     }

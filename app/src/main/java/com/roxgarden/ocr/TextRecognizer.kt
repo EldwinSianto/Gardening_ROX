@@ -21,13 +21,31 @@ data class RecognitionResult(
 class TextRecognizer(
     private val session: OrtSession,
     private val ortEnv: OrtEnvironment,
-    private val characterDict: List<String>
+    private val characterDict: List<String>,
+    private val buildSpans: Boolean = true
 ) {
     companion object {
-        private const val IMG_HEIGHT = 48
+        internal const val IMG_HEIGHT = 48
         private const val IMG_WIDTH = 320
         private const val BATCH_SIZE = 6
         private const val MIN_SPAN_RATIO = 1e-3f
+        internal const val MIN_TARGET_WIDTH = 96
+        internal const val WIDTH_PADDING_PX = 16
+
+        /**
+         * Menghitung lebar target berdasarkan rasio W/H maksimum dalam batch.
+         * Hasil di-clamp ke [MIN_TARGET_WIDTH] dan dibulatkan ke atas ke kelipatan 8.
+         */
+        internal fun computeTargetWidth(
+            maxWhRatio: Float,
+            imgHeight: Int = IMG_HEIGHT,
+            minWidth: Int = MIN_TARGET_WIDTH
+        ): Int {
+            val safeRatio = maxWhRatio.coerceAtLeast(0.1f)
+            val raw = ceil(imgHeight * safeRatio).toInt() + WIDTH_PADDING_PX
+            val clamped = raw.coerceAtLeast(minWidth)
+            return ((clamped + 7) / 8) * 8
+        }
 
         /**
          * Menjalankan satu siklus inferensi ONNX dengan jaminan penutupan resource:
@@ -85,8 +103,8 @@ class TextRecognizer(
     private fun processBatch(batchImages: List<Bitmap>): List<RecognitionResult> {
         if (batchImages.isEmpty()) return emptyList()
 
-        // Calculate max width-height ratio for the batch (baseline ratio aligns with Python implementation)
-        var maxWhRatio = IMG_WIDTH.toFloat() / IMG_HEIGHT
+        // Hitung rasio W/H maksimum murni dari gambar aktual dalam batch
+        var maxWhRatio = 0f
         for (image in batchImages) {
             val ratio = image.width.toFloat() / image.height
             if (ratio > maxWhRatio) {
@@ -94,7 +112,7 @@ class TextRecognizer(
             }
         }
 
-        val targetWidth = ceil(IMG_HEIGHT * maxWhRatio).toInt().coerceAtLeast(1)
+        val targetWidth = computeTargetWidth(maxWhRatio)
 
         // Prepare batch input
         val batchSize = batchImages.size
@@ -140,32 +158,25 @@ class TextRecognizer(
             resizedBitmap.recycle()
         }
 
-        // Normalize and convert to CHW format
+        // Normalisasi dan konversi ke format CHW
         val baseOffset = batchIndex * 3 * IMG_HEIGHT * targetWidth
-
         val channelStride = IMG_HEIGHT * targetWidth
+        val normScale = 2.0f / 255.0f
 
         for (y in 0 until IMG_HEIGHT) {
             val rowOffset = y * targetWidth
             val sourceRowOffset = y * resizedWidth
 
-            for (x in 0 until targetWidth) {
+            for (x in 0 until resizedWidth) {
                 val pixelIndex = rowOffset + x
+                val pixel = pixels[sourceRowOffset + x]
+                val b = (pixel and 0xFF) * normScale
+                val g = ((pixel shr 8) and 0xFF) * normScale
+                val r = ((pixel shr 16) and 0xFF) * normScale
 
-                if (x < resizedWidth) {
-                    val pixel = pixels[sourceRowOffset + x]
-                    val b = (pixel and 0xFF) / 255.0f
-                    val g = ((pixel shr 8) and 0xFF) / 255.0f
-                    val r = ((pixel shr 16) and 0xFF) / 255.0f
-
-                    outputArray[baseOffset + pixelIndex] = (b - 0.5f) / 0.5f
-                    outputArray[baseOffset + channelStride + pixelIndex] = (g - 0.5f) / 0.5f
-                    outputArray[baseOffset + 2 * channelStride + pixelIndex] = (r - 0.5f) / 0.5f
-                } else {
-                    outputArray[baseOffset + pixelIndex] = 0f
-                    outputArray[baseOffset + channelStride + pixelIndex] = 0f
-                    outputArray[baseOffset + 2 * channelStride + pixelIndex] = 0f
-                }
+                outputArray[baseOffset + pixelIndex] = b - 1f
+                outputArray[baseOffset + channelStride + pixelIndex] = g - 1f
+                outputArray[baseOffset + 2 * channelStride + pixelIndex] = r - 1f
             }
         }
 
@@ -228,7 +239,7 @@ class TextRecognizer(
         val safeScale = if (scale.isFinite() && scale > 0f) scale else 1f
         val decodedChars = mutableListOf<String>()
         val decodedProbs = mutableListOf<Float>()
-        val spans = mutableListOf<CharacterSpan>()
+        val spans = if (buildSpans) mutableListOf<CharacterSpan>() else null
 
         var t = 0
         while (t < seqLen) {
@@ -257,29 +268,31 @@ class TextRecognizer(
                 val meanProb = probSum / count
                 decodedProbs.add(meanProb)
 
-                val minSpan = ((1f / seqLen) * safeScale).coerceAtLeast(MIN_SPAN_RATIO)
+                if (spans != null) {
+                    val minSpan = ((1f / seqLen) * safeScale).coerceAtLeast(MIN_SPAN_RATIO)
 
-                var startRatio = (start.toFloat() / seqLen) * safeScale
-                var endRatio = (end.toFloat() / seqLen) * safeScale
+                    var startRatio = (start.toFloat() / seqLen) * safeScale
+                    var endRatio = (end.toFloat() / seqLen) * safeScale
 
-                startRatio = startRatio.coerceIn(0f, 1f)
-                endRatio = endRatio.coerceIn(startRatio, 1f)
+                    startRatio = startRatio.coerceIn(0f, 1f)
+                    endRatio = endRatio.coerceIn(startRatio, 1f)
 
-                if (endRatio - startRatio < minSpan) {
-                    endRatio = (startRatio + minSpan).coerceAtMost(1f)
                     if (endRatio - startRatio < minSpan) {
-                        startRatio = (endRatio - minSpan).coerceAtLeast(0f)
+                        endRatio = (startRatio + minSpan).coerceAtMost(1f)
+                        if (endRatio - startRatio < minSpan) {
+                            startRatio = (endRatio - minSpan).coerceAtLeast(0f)
+                        }
                     }
-                }
 
-                spans.add(
-                    CharacterSpan(
-                        text = character,
-                        confidence = meanProb,
-                        startRatio = startRatio,
-                        endRatio = endRatio
+                    spans.add(
+                        CharacterSpan(
+                            text = character,
+                            confidence = meanProb,
+                            startRatio = startRatio,
+                            endRatio = endRatio
+                        )
                     )
-                )
+                }
             }
 
             t = end
@@ -292,7 +305,7 @@ class TextRecognizer(
             0f
         }
 
-        return RecognitionResult(text, confidence, spans)
+        return RecognitionResult(text, confidence, spans ?: emptyList())
     }
 }
 

@@ -198,17 +198,22 @@ internal class PlantGridFinder(
         val rt = rect?.get(1)?.coerceIn(0, a.height - 1) ?: (a.height * 0.25).toInt()
         val rr = rect?.get(2)?.coerceIn(rl + 1, a.width) ?: (a.width * 0.45).toInt()
         val rb = rect?.get(3)?.coerceIn(rt + 1, a.height) ?: (a.height * 0.85).toInt()
+        val rw = rr - rl
+        if (rw <= 0) return true
         val step = 12
+        val rowA = IntArray(rw); val rowB = IntArray(rw)
         var sum = 0L; var n = 0
         var y = rt
         while (y < rb) {
-            var x = rl
-            while (x < rr) {
-                val pa = a.getPixel(x, y); val pb = b.getPixel(x, y)
+            a.getPixels(rowA, 0, rw, rl, y, rw, 1)
+            b.getPixels(rowB, 0, rw, rl, y, rw, 1)
+            var dx = 0
+            while (dx < rw) {
+                val pa = rowA[dx]; val pb = rowB[dx]
                 val la = (pa shr 16 and 0xff) + (pa shr 8 and 0xff) + (pa and 0xff)
                 val lb = (pb shr 16 and 0xff) + (pb shr 8 and 0xff) + (pb and 0xff)
                 sum += kotlin.math.abs(la - lb); n++
-                x += step
+                dx += step
             }
             y += step
         }

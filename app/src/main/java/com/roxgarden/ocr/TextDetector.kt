@@ -30,6 +30,99 @@ class TextDetector(
         private const val MIN_SIZE = 3
         private const val MAX_CANDIDATES = 1000
         private const val EPSILON = 1e-6f
+
+        /**
+         * Ekstraksi komponen terhubung hemat CPU & GC:
+         * - Flat 1D array untuk `visited` & `stack` (tanpa Array<BooleanArray> / boxing Pair)
+         * - Hanya simpan titik ekstrem per baris `(minX, y)` & `(maxX, y)` karena convex hull-nya
+         *   identik secara matematis dengan seluruh piksel komponen (~20-100× lebih sedikit alokasi).
+         * - Mengembalikan koordinat Int murni (`List<Pair<Int, Int>>`) agar 100% dapat diuji di JVM
+         *   tanpa tergantung stub `android.graphics.PointF`.
+         */
+        internal fun extractComponentHullInputs(
+            probMap: FloatArray,
+            width: Int,
+            height: Int,
+            threshold: Float = THRESH,
+            minPixels: Int = 4,
+            maxCandidates: Int = MAX_CANDIDATES
+        ): List<Pair<Int, List<Pair<Int, Int>>>> {
+            if (width <= 0 || height <= 0 || probMap.size < width * height) return emptyList()
+            val total = width * height
+            val visited = BooleanArray(total)
+            val stack = IntArray(total)
+            val rowMinX = IntArray(height) { Int.MAX_VALUE }
+            val rowMaxX = IntArray(height) { -1 }
+            val components = mutableListOf<Pair<Int, List<Pair<Int, Int>>>>()
+
+            for (y in 0 until height) {
+                val rowBase = y * width
+                for (x in 0 until width) {
+                    val idx = rowBase + x
+                    if (probMap[idx] <= threshold || visited[idx]) continue
+
+                    var pixelCount = 0
+                    var minY = y
+                    var maxY = y
+                    var stackTop = 0
+                    stack[stackTop++] = idx
+                    visited[idx] = true
+
+                    while (stackTop > 0) {
+                        val currentIdx = stack[--stackTop]
+                        val cy = currentIdx / width
+                        val cx = currentIdx - cy * width
+                        pixelCount++
+
+                        if (cy < minY) minY = cy
+                        if (cy > maxY) maxY = cy
+                        if (cx < rowMinX[cy]) rowMinX[cy] = cx
+                        if (cx > rowMaxX[cy]) rowMaxX[cy] = cx
+
+                        for (dy in -1..1) {
+                            val ny = cy + dy
+                            if (ny < 0 || ny >= height) continue
+                            val nRow = ny * width
+                            for (dx in -1..1) {
+                                if (dx == 0 && dy == 0) continue
+                                val nx = cx + dx
+                                if (nx < 0 || nx >= width) continue
+                                val nIdx = nRow + nx
+                                if (probMap[nIdx] > threshold && !visited[nIdx]) {
+                                    visited[nIdx] = true
+                                    stack[stackTop++] = nIdx
+                                }
+                            }
+                        }
+                    }
+
+                    if (pixelCount >= minPixels) {
+                        val extremaPoints = ArrayList<Pair<Int, Int>>((maxY - minY + 1) * 2)
+                        for (row in minY..maxY) {
+                            val minX = rowMinX[row]
+                            val maxX = rowMaxX[row]
+                            if (maxX >= minX) {
+                                extremaPoints.add(minX to row)
+                                if (minX != maxX) {
+                                    extremaPoints.add(maxX to row)
+                                }
+                            }
+                        }
+                        components.add(pixelCount to extremaPoints)
+                    }
+                    // WAJIB reset semua baris tersentuh bahkan jika komponen dibuang (< minPixels),
+                    // agar sisa koordinat noise tidak mencemari komponen berikutnya di baris yang sama.
+                    for (row in minY..maxY) {
+                        rowMinX[row] = Int.MAX_VALUE
+                        rowMaxX[row] = -1
+                    }
+                }
+            }
+
+            return components
+                .sortedByDescending { it.first }
+                .take(maxCandidates)
+        }
     }
 
     fun detect(bitmap: Bitmap): List<TextBox> {
@@ -121,25 +214,26 @@ class TextDetector(
         val pixels = IntArray(resizedWidth * resizedHeight)
         resizedBitmap.getPixels(pixels, 0, resizedWidth, 0, 0, resizedWidth, resizedHeight)
 
-        // Normalization parameters from OnnxOCR
-        val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
-        val std = floatArrayOf(0.229f, 0.224f, 0.225f)
-        val scale = 1.0f / 255.0f
+        // Normalization parameters from OnnxOCR (precomputed agar tidak ada pembagian di inner loop)
+        val invStd0 = 1.0f / (255.0f * 0.229f)
+        val invStd1 = 1.0f / (255.0f * 0.224f)
+        val invStd2 = 1.0f / (255.0f * 0.225f)
+        val meanOverStd0 = 0.485f / 0.229f
+        val meanOverStd1 = 0.456f / 0.224f
+        val meanOverStd2 = 0.406f / 0.225f
+        val planeSize = resizedHeight * resizedWidth
+        val plane2 = 2 * planeSize
 
-        var pixelIndex = 0
-        for (y in 0 until resizedHeight) {
-            for (x in 0 until resizedWidth) {
-                val pixel = pixels[y * resizedWidth + x]
-                val b = (pixel and 0xFF) * scale
-                val g = ((pixel shr 8) and 0xFF) * scale
-                val r = ((pixel shr 16) and 0xFF) * scale
+        for (i in 0 until planeSize) {
+            val pixel = pixels[i]
+            val b = pixel and 0xFF
+            val g = (pixel shr 8) and 0xFF
+            val r = (pixel shr 16) and 0xFF
 
-                // CHW format, BGR order to match PaddleOCR training data
-                inputArray[pixelIndex] = (b - mean[0]) / std[0]
-                inputArray[pixelIndex + resizedHeight * resizedWidth] = (g - mean[1]) / std[1]
-                inputArray[pixelIndex + 2 * resizedHeight * resizedWidth] = (r - mean[2]) / std[2]
-                pixelIndex++
-            }
+            // CHW format, BGR order to match PaddleOCR training data
+            inputArray[i] = b * invStd0 - meanOverStd0
+            inputArray[i + planeSize] = g * invStd1 - meanOverStd1
+            inputArray[i + plane2] = r * invStd2 - meanOverStd2
         }
 
         if (resizedBitmap !== bitmap && !resizedBitmap.isRecycled) {
@@ -178,40 +272,26 @@ class TextDetector(
         resizedHeight: Int,
         handler: (TextBox, Float) -> Boolean
     ) {
-        val outputArray = ImageUtils.toFloatArray(output.floatBuffer)
-        val probMap = Array(resizedHeight) { FloatArray(resizedWidth) }
+        // Pakai outputArray langsung sebagai probMap flat (index y * resizedWidth + x)
+        // — tanpa alokasi Array<FloatArray> maupun binaryMap.
+        val probMap = ImageUtils.toFloatArray(output.floatBuffer)
 
-        // Extract probability map (first channel)
-        for (y in 0 until resizedHeight) {
-            for (x in 0 until resizedWidth) {
-                probMap[y][x] = outputArray[y * resizedWidth + x]
-            }
-        }
-
-        // Apply threshold to get binary map
-        val binaryMap = Array(resizedHeight) { BooleanArray(resizedWidth) }
-        for (y in 0 until resizedHeight) {
-            for (x in 0 until resizedWidth) {
-                binaryMap[y][x] = probMap[y][x] > THRESH
-            }
-        }
-
-        val components = extractConnectedComponents(binaryMap)
-            .sortedByDescending { it.size }
-            .take(MAX_CANDIDATES)
+        // Ekstraksi komponen terhubung + row extrema (compact hull inputs)
+        val components = extractComponentHullInputs(probMap, resizedWidth, resizedHeight)
         val scaleX = originalWidth.toFloat() / resizedWidth
         val scaleY = originalHeight.toFloat() / resizedHeight
 
-        componentLoop@ for (component in components) {
-            if (component.size < 4) continue
+        componentLoop@ for ((pixelCount, extremaCoords) in components) {
+            if (pixelCount < 4) continue
 
-            val hull = convexHull(component)
+            val extremaPoints = extremaCoords.map { (ex, ey) -> PointF(ex.toFloat(), ey.toFloat()) }
+            val hull = convexHull(extremaPoints)
             if (hull.size < 3) continue
 
             val rect = minimumAreaRectangle(hull, pointsAreConvex = true)
             if (rect.isEmpty()) continue
 
-            val score = calculateBoxScore(probMap, rect)
+            val score = calculateBoxScore(probMap, resizedWidth, resizedHeight, rect)
             if (score < BOX_THRESH) continue
 
             val unclippedPolygon = unclipBox(rect, UNCLIP_RATIO)
@@ -237,70 +317,46 @@ class TextDetector(
         }
     }
 
-    private fun extractConnectedComponents(binaryMap: Array<BooleanArray>): List<List<PointF>> {
-        val height = binaryMap.size
-        val width = if (height > 0) binaryMap[0].size else 0
-        val visited = Array(height) { BooleanArray(width) }
-        val components = mutableListOf<List<PointF>>()
-        val stack = ArrayDeque<Pair<Int, Int>>()
-
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                if (!binaryMap[y][x] || visited[y][x]) continue
-
-                val points = mutableListOf<PointF>()
-                stack.clear()
-                stack.add(Pair(x, y))
-                visited[y][x] = true
-
-                while (stack.isNotEmpty()) {
-                    val (cx, cy) = stack.removeLast()
-                    points.add(PointF(cx.toFloat(), cy.toFloat()))
-
-                    for (dy in -1..1) {
-                        for (dx in -1..1) {
-                            if (dx == 0 && dy == 0) continue
-                            val nx = cx + dx
-                            val ny = cy + dy
-                            if (nx in 0 until width && ny in 0 until height &&
-                                binaryMap[ny][nx] && !visited[ny][nx]
-                            ) {
-                                visited[ny][nx] = true
-                                stack.add(Pair(nx, ny))
-                            }
-                        }
-                    }
-                }
-
-                components.add(points)
-            }
-        }
-
-        return components
-    }
-
-    private fun calculateBoxScore(probMap: Array<FloatArray>, polygon: List<PointF>): Float {
+    private fun calculateBoxScore(
+        probMap: FloatArray,
+        width: Int,
+        height: Int,
+        polygon: List<PointF>
+    ): Float {
         if (polygon.isEmpty()) return 0f
 
-        var minX = floor(polygon.minOf { it.x.toDouble() }).toInt()
-        var maxX = ceil(polygon.maxOf { it.x.toDouble() }).toInt()
-        var minY = floor(polygon.minOf { it.y.toDouble() }).toInt()
-        var maxY = ceil(polygon.maxOf { it.y.toDouble() }).toInt()
+        // Single-pass min/max bounds (tanpa 4x polygon.minOf/maxOf)
+        var minX = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (p in polygon) {
+            if (p.x < minX) minX = p.x
+            if (p.x > maxX) maxX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.y > maxY) maxY = p.y
+        }
 
-        minX = min(max(minX, 0), probMap[0].size - 1)
-        maxX = min(max(maxX, 0), probMap[0].size - 1)
-        minY = min(max(minY, 0), probMap.size - 1)
-        maxY = min(max(maxY, 0), probMap.size - 1)
+        var x0 = floor(minX.toDouble()).toInt()
+        var x1 = ceil(maxX.toDouble()).toInt()
+        var y0 = floor(minY.toDouble()).toInt()
+        var y1 = ceil(maxY.toDouble()).toInt()
 
-        if (maxX < minX || maxY < minY) return 0f
+        x0 = min(max(x0, 0), width - 1)
+        x1 = min(max(x1, 0), width - 1)
+        y0 = min(max(y0, 0), height - 1)
+        y1 = min(max(y1, 0), height - 1)
+
+        if (x1 < x0 || y1 < y0) return 0f
 
         var sum = 0f
         var count = 0
 
-        for (y in minY..maxY) {
-            for (x in minX..maxX) {
+        for (y in y0..y1) {
+            val rowOffset = y * width
+            for (x in x0..x1) {
                 if (isPointInsideQuad(x + 0.5f, y + 0.5f, polygon)) {
-                    sum += probMap[y][x]
+                    sum += probMap[rowOffset + x]
                     count++
                 }
             }

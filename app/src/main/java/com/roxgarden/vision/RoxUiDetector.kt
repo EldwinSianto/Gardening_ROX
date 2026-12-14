@@ -3,6 +3,9 @@ package com.roxgarden.vision
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import com.roxgarden.core.OrtSessionConfig
+import com.roxgarden.ocr.ModelManager
+import com.roxgarden.ocr.ImageUtils
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -11,6 +14,7 @@ import android.graphics.Paint
 import android.util.Log
 import java.io.File
 import java.nio.FloatBuffer
+import java.util.Arrays
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.math.max
@@ -207,22 +211,23 @@ class RoxUiDetector private constructor(
                     return null
                 }
                 val cacheDir = File(context.filesDir, ASSET_DIR).apply { mkdirs() }
-                val targetFile = File(cacheDir, ASSET_MODEL_NAME)
-                val tmpFile = File(cacheDir, "$ASSET_MODEL_NAME.tmp")
-                context.assets.open(ASSET_MODEL_PATH).use { input ->
-                    tmpFile.outputStream().use { out -> input.copyTo(out) }
+                // Optimasi: hindari copy ~10.7 MB tiap restart dengan extract atomik berbasis versi
+                val extracted = ModelManager.extractAssetsAtomically(
+                    cacheDir, "rox-ui-v1", listOf(ASSET_MODEL_NAME)
+                ) { name -> context.assets.open("$ASSET_DIR/$name") }
+                if (!extracted) {
+                    Log.w(TAG, "Gagal extract model $ASSET_MODEL_PATH -> pakai fallback OCR/template")
+                    return null
                 }
-                if (targetFile.exists()) targetFile.delete()
-                tmpFile.renameTo(targetFile)
+                val targetFile = File(cacheDir, ASSET_MODEL_NAME)
 
                 val env = OrtEnvironment.getEnvironment()
-                val opts = OrtSession.SessionOptions().apply {
-                    setIntraOpNumThreads(4)
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                val threads = OrtSessionConfig.recommendedIntraOpThreads()
+                val session = OrtSessionConfig.createLowCpuOptions().use { opts ->
+                    env.createSession(targetFile.absolutePath, opts)
                 }
-                val session = env.createSession(targetFile.absolutePath, opts)
                 val inputName = session.inputNames.first()
-                Log.d(TAG, "RoxUiDetector siap (${targetFile.length() / 1024} KB, classes=$NUM_CLASSES, input=$inputName)")
+                Log.d(TAG, "RoxUiDetector siap (${targetFile.length() / 1024} KB, classes=$NUM_CLASSES, threads=$threads, input=$inputName)")
                 RoxUiDetector(env, session, inputName)
             } catch (t: Throwable) {
                 Log.w(TAG, "Gagal memuat RoxUiDetector: ${t.message}")
@@ -280,6 +285,61 @@ class RoxUiDetector private constructor(
                 val cy = output[1][a]
                 val bw = output[2][a]
                 val bh = output[3][a]
+
+                val x1Orig = ((cx - bw * 0.5f) - spec.padX) / spec.scale
+                val y1Orig = ((cy - bh * 0.5f) - spec.padY) / spec.scale
+                val x2Orig = ((cx + bw * 0.5f) - spec.padX) / spec.scale
+                val y2Orig = ((cy + bh * 0.5f) - spec.padY) / spec.scale
+
+                val left = (x1Orig / safeW).coerceIn(0f, 1f)
+                val top = (y1Orig / safeH).coerceIn(0f, 1f)
+                val right = (x2Orig / safeW).coerceIn(0f, 1f)
+                val bottom = (y2Orig / safeH).coerceIn(0f, 1f)
+                if (right <= left || bottom <= top) continue
+
+                candidates.add(RoxUiDetection(enumCls, bestConf, left, top, right, bottom))
+            }
+            return nmsPerClass(candidates, iouThreshold)
+        }
+
+        /**
+         * Decode tensor output YOLO11n detection-only dari flat FloatArray `[numChannels, numAnchors]` row-major.
+         * Layout: channel `ch` anchor `a` ada di `flat[ch * numAnchors + a]`.
+         * Logika decoding & NMS identik dengan [decodeYoloOutput].
+         */
+        internal fun decodeYoloOutputFlat(
+            flat: FloatArray,
+            numChannels: Int,
+            numAnchors: Int,
+            srcW: Int,
+            srcH: Int,
+            spec: RoxUiLetterboxSpec,
+            numClasses: Int = NUM_CLASSES,
+            confThreshold: Float = DEFAULT_CONF_THRESH,
+            iouThreshold: Float = DEFAULT_IOU_THRESH
+        ): List<RoxUiDetection> {
+            if (numChannels < 4 + numClasses || numAnchors <= 0) return emptyList()
+            val safeW = srcW.coerceAtLeast(1).toFloat()
+            val safeH = srcH.coerceAtLeast(1).toFloat()
+            val candidates = ArrayList<RoxUiDetection>()
+
+            for (a in 0 until numAnchors) {
+                var bestCls = -1
+                var bestConf = confThreshold
+                for (c in 0 until numClasses) {
+                    val s = flat[(4 + c) * numAnchors + a]
+                    if (s > bestConf) {
+                        bestConf = s
+                        bestCls = c
+                    }
+                }
+                if (bestCls < 0) continue
+                val enumCls = RoxUiClass.fromId(bestCls) ?: continue
+
+                val cx = flat[0 * numAnchors + a]
+                val cy = flat[1 * numAnchors + a]
+                val bw = flat[2 * numAnchors + a]
+                val bh = flat[3 * numAnchors + a]
 
                 val x1Orig = ((cx - bw * 0.5f) - spec.padX) / spec.scale
                 val y1Orig = ((cy - bh * 0.5f) - spec.padY) / spec.scale
@@ -379,24 +439,30 @@ class RoxUiDetector private constructor(
         val srcH = bitmap.height.coerceAtLeast(1)
         val spec = computeLetterbox(srcW, srcH, INPUT_SIZE)
 
-        val letterboxed = Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
         val scaled = Bitmap.createScaledBitmap(bitmap, spec.scaledW, spec.scaledH, true)
         var inputTensor: OnnxTensor? = null
         var result: OrtSession.Result? = null
         try {
-            val canvas = Canvas(letterboxed)
-            canvas.drawColor(Color.rgb(114, 114, 114))
-            canvas.drawBitmap(scaled, spec.padX, spec.padY, Paint(Paint.FILTER_BITMAP_FLAG))
-
+            // Optimasi preprocessing: hindari alokasi Bitmap 640x640 + Canvas, langsung scatter-normalize
             val plane = INPUT_SIZE * INPUT_SIZE
-            val pixels = IntArray(plane)
-            letterboxed.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
             val data = FloatArray(3 * plane)
-            for (i in 0 until plane) {
-                val p = pixels[i]
-                data[i] = ((p shr 16) and 0xFF) / 255f
-                data[plane + i] = ((p shr 8) and 0xFF) / 255f
-                data[2 * plane + i] = (p and 0xFF) / 255f
+            Arrays.fill(data, 114f / 255f) // padding abu-abu default
+
+            val pixels = IntArray(spec.scaledW * spec.scaledH)
+            scaled.getPixels(pixels, 0, spec.scaledW, 0, 0, spec.scaledW, spec.scaledH)
+            val padXInt = spec.padX.toInt()
+            val padYInt = spec.padY.toInt()
+            val inv255 = 1f / 255f
+            for (y in 0 until spec.scaledH) {
+                val rowOffset = (padYInt + y) * INPUT_SIZE + padXInt
+                val pixRowOffset = y * spec.scaledW
+                for (x in 0 until spec.scaledW) {
+                    val p = pixels[pixRowOffset + x]
+                    val idx = rowOffset + x
+                    data[idx] = ((p shr 16) and 0xFF) * inv255
+                    data[plane + idx] = ((p shr 8) and 0xFF) * inv255
+                    data[2 * plane + idx] = (p and 0xFF) * inv255
+                }
             }
 
             inputTensor = OnnxTensor.createTensor(
@@ -405,10 +471,16 @@ class RoxUiDetector private constructor(
                 longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
             )
             result = session.run(mapOf(inputName to inputTensor))
-            @Suppress("UNCHECKED_CAST")
-            val rawOut = result[0].value as Array<Array<FloatArray>>
-            val dets = decodeYoloOutput(
-                output = rawOut[0],
+            // Optimasi: hindari konversi ke Array<Array<FloatArray>> yang alokasi jutaan objek
+            val tensor = result[0] as OnnxTensor
+            val shape = tensor.info.shape
+            val numChannels = shape[1].toInt()
+            val numAnchors = shape[2].toInt()
+            val flat = ImageUtils.toFloatArray(tensor.floatBuffer)
+            val dets = decodeYoloOutputFlat(
+                flat = flat,
+                numChannels = numChannels,
+                numAnchors = numAnchors,
                 srcW = srcW,
                 srcH = srcH,
                 spec = spec,
@@ -424,8 +496,7 @@ class RoxUiDetector private constructor(
         } finally {
             try { result?.close() } catch (_: Throwable) {}
             try { inputTensor?.close() } catch (_: Throwable) {}
-            if (!scaled.isRecycled) scaled.recycle()
-            if (!letterboxed.isRecycled) letterboxed.recycle()
+            if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
         }
     }
 

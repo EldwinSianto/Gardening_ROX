@@ -92,11 +92,16 @@ internal class AutoFightController(
 
     internal fun autoFightCyanRatio(screen: Bitmap): Float {
         val w = screen.width; val h = screen.height
+        if (w <= 0 || h <= 0) return 0f
         val x0 = (AUTO_FIGHT_RECT[0] * w).toInt().coerceIn(0, w - 1)
         val y0 = (AUTO_FIGHT_RECT[1] * h).toInt().coerceIn(0, h - 1)
         val x1 = (AUTO_FIGHT_RECT[2] * w).toInt().coerceIn(x0, w - 1)
         val y1 = (AUTO_FIGHT_RECT[3] * h).toInt().coerceIn(y0, h - 1)
-        return computeRegionCyanRatio(x0, y0, x1, y1) { x, y -> screen.getPixel(x, y) }
+        val rw = x1 - x0 + 1
+        val rh = y1 - y0 + 1
+        val pixels = IntArray(rw * rh)
+        screen.getPixels(pixels, 0, rw, x0, y0, rw, rh)
+        return computeRegionCyanRatio(x0, y0, x1, y1) { x, y -> pixels[(y - y0) * rw + (x - x0)] }
     }
 
     /**

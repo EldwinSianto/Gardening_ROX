@@ -6,6 +6,7 @@ import android.graphics.PointF
 import android.graphics.RectF
 import android.util.Log
 import ai.onnxruntime.*
+import com.roxgarden.core.OrtSessionConfig
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
@@ -56,13 +57,18 @@ data class DebugOptions(
 class OcrProcessor(
     private val context: Context,
     private val modelFiles: ModelFiles,
-    private val useAngleClassification: Boolean = true,
+    // Teks UI ROX selalu horizontal (tidak pernah terbalik 180°); matikan cls secara default
+    // untuk menghemat RAM cls.onnx, inferensi cls, dan mencegah double-recognition.
+    private val useAngleClassification: Boolean = false,
     private val debugOptions: DebugOptions = DebugOptions(),
     sharedDetectionSession: OrtSession? = null,
     sharedClassificationSession: OrtSession? = null,
     private val cropCollector: OcrCropCollector? = null,
     private val sessionLock: java.util.concurrent.locks.ReentrantReadWriteLock =
-        java.util.concurrent.locks.ReentrantReadWriteLock()
+        java.util.concurrent.locks.ReentrantReadWriteLock(),
+    // Tidak ada pemanggil produksi yang membaca OcrResult.characters; default false agar
+    // tidak membuang CPU untuk orderPointsClockwise/atan2 dan alokasi PointF per karakter.
+    private val buildCharacters: Boolean = false
 ) {
     companion object {
         private const val MIN_RECOGNITION_SCORE = 0.8f
@@ -110,6 +116,24 @@ class OcrProcessor(
         }
 
         /**
+         * Pilih hanya indeks crop yang benar-benar diputar 180° oleh classifier agar
+         * recognizeText() kedua tidak mengulang inferensi pada gambar yang tidak berubah.
+         * Murni JVM untuk unit test.
+         */
+        internal fun selectRotatedIndices(
+            indices: List<Int>,
+            rotatedFlags: List<Boolean>
+        ): List<Int> {
+            val n = minOf(indices.size, rotatedFlags.size)
+            if (n == 0) return emptyList()
+            val rotated = ArrayList<Int>()
+            for (i in 0 until n) {
+                if (rotatedFlags[i]) rotated.add(indices[i])
+            }
+            return rotated
+        }
+
+        /**
          * Tutup sesi di bawah WRITE lock. markClosed() dipanggil PALING DULU supaya
          * inferensi baru langsung memakai fallback, lalu writeLock() menunggu inferensi
          * yang sedang berjalan selesai sebelum closeBlock() dieksekusi. Idempoten.
@@ -137,9 +161,7 @@ class OcrProcessor(
     private val nativeClosed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val ortEnv = OrtEnvironment.getEnvironment()
-    private val sessionOptions = OrtSession.SessionOptions().apply {
-        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-    }
+    private val sessionOptions = OrtSessionConfig.createLowCpuOptions()
 
     // Sesi yang dipinjam dari OcrProcessor lain TIDAK boleh ditutup saat close() ini dipanggil.
     private val ownsDetectionSession: Boolean = sharedDetectionSession == null
@@ -201,7 +223,8 @@ class OcrProcessor(
             sharedDetectionSession = detectionSession,
             sharedClassificationSession = classificationSession,
             cropCollector = cropCollector,
-            sessionLock = sessionLock
+            sessionLock = sessionLock,
+            buildCharacters = buildCharacters
         )
 
     private fun loadCharacterDict() {
@@ -337,19 +360,23 @@ class OcrProcessor(
                 }
 
                 if (lowConfidenceIndices.isNotEmpty()) {
-                    classifyAndRotateIndices(
+                    val rotatedIndices = classifyAndRotateIndices(
                         croppedImages,
                         lowConfidenceIndices,
                         classificationMask,
                         rotationStates,
                         "angle_confidence"
                     )
-                    val refreshed = recognizeText(lowConfidenceIndices.map { croppedImages[it] })
-                    lowConfidenceIndices.forEachIndexed { refreshedIndex, originalIndex ->
-                        val current = recognitionResults[originalIndex]
-                        val updated = refreshed[refreshedIndex]
-                        recognitionResults[originalIndex] =
-                            if (updated.confidence > current.confidence) updated else current
+                    // Hanya jalankan ulang recognizer untuk crop yang benar-benar diputar 180° —
+                    // gambar yang tidak diputar identik dengan pass pertama.
+                    if (rotatedIndices.isNotEmpty()) {
+                        val refreshed = recognizeText(rotatedIndices.map { croppedImages[it] })
+                        rotatedIndices.forEachIndexed { refreshedIndex, originalIndex ->
+                            val current = recognitionResults[originalIndex]
+                            val updated = refreshed[refreshedIndex]
+                            recognitionResults[originalIndex] =
+                                if (updated.confidence > current.confidence) updated else current
+                        }
                     }
                 }
             }
@@ -373,12 +400,16 @@ class OcrProcessor(
                 }
             }
 
-            val characterBoxesPerDetection = recognitionResults.mapIndexed { index, result ->
-                buildCharacterBoxes(
-                    detectionResult[index],
-                    result.characterSpans,
-                    rotationStates[index]
-                )
+            val characterBoxesPerDetection = if (buildCharacters) {
+                recognitionResults.mapIndexed { index, result ->
+                    buildCharacterBoxes(
+                        detectionResult[index],
+                        result.characterSpans,
+                        rotationStates[index]
+                    )
+                }
+            } else {
+                null
             }
 
             // Step 4: Filter by confidence score
@@ -394,7 +425,7 @@ class OcrProcessor(
                     filteredResults.add(detectionResult[i])
                     filteredTexts.add(recognition.text)
                     filteredScores.add(recognition.confidence)
-                    filteredCharacters.add(characterBoxesPerDetection[i])
+                    filteredCharacters.add(characterBoxesPerDetection?.get(i) ?: emptyList())
                 }
             }
             if (filteredResults.isEmpty()) {
@@ -494,9 +525,9 @@ class OcrProcessor(
         classificationMask: BooleanArray,
         rotationStates: BooleanArray,
         stageLabel: String
-    ) {
+    ): List<Int> {
         if (!useAngleClassification || indices.isEmpty()) {
-            return
+            return emptyList()
         }
 
         val session = classificationSession
@@ -505,10 +536,12 @@ class OcrProcessor(
         val classifier = TextClassifier(session, ortEnv)
         val subset = indices.map { images[it] }
         val outputs = classifier.classifyAndRotate(subset)
+        val rotatedFlags = ArrayList<Boolean>(outputs.size)
 
         indices.forEachIndexed { idx, imageIndex ->
             classificationMask[imageIndex] = true
             val output = outputs[idx]
+            rotatedFlags.add(output.rotated)
             val old = images[imageIndex]
             if (output.rotated) {
                 rotationStates[imageIndex] = !rotationStates[imageIndex]
@@ -519,10 +552,11 @@ class OcrProcessor(
             }
             saveDebugBitmap(output.bitmap, "crop", imageIndex, stageLabel)
         }
+        return selectRotatedIndices(indices, rotatedFlags)
     }
 
     private fun recognizeText(images: List<Bitmap>): List<RecognitionResult> {
-        val recognizer = TextRecognizer(recognitionSession, ortEnv, characterDict)
+        val recognizer = TextRecognizer(recognitionSession, ortEnv, characterDict, buildSpans = buildCharacters)
         return recognizer.recognize(images)
     }
 

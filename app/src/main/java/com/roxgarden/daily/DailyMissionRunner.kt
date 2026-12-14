@@ -197,6 +197,30 @@ class DailyMissionRunner(
         // mis. karakter mati berulang kali sementara tracker tetap bergoyang.
         private const val SUBMIT_HARD_CAP_MS = 25 * 60_000L
         private const val SUBMIT_POLL_MS = 2000L
+        internal const val SUBMIT_POLL_AUTOFIGHT_MS = 3500L
+        internal const val SUBMIT_YOLO_EVERY_AUTOFIGHT = 3
+
+        /**
+         * Saat auto-fight aktif (misi kill), UI tidak berubah cepat — naikkan jeda poll dari 2s -> 3.5s
+         * supaya frekuensi capture + OCR turun ~43% tanpa melambatkan respons misi non-combat.
+         */
+        internal fun nextSubmitPollDelayMs(autoFightOn: Boolean): Long =
+            if (autoFightOn) SUBMIT_POLL_AUTOFIGHT_MS else SUBMIT_POLL_MS
+
+        /**
+         * Saat auto-fight terdeteksi ON lewat pixel cyan murah, YOLO hanya perlu jalan 1 dari N poll
+         * (poll ke-1, 4, 7, ...) karena template Fly Wing & Interact Hand tetap dicek setiap poll.
+         */
+        internal fun shouldRunSubmitYolo(
+            pollIndex: Int,
+            autoFightCyanOn: Boolean,
+            everyN: Int = SUBMIT_YOLO_EVERY_AUTOFIGHT
+        ): Boolean {
+            if (!autoFightCyanOn) return true
+            if (everyN <= 1) return true
+            if (pollIndex <= 1) return true
+            return (pollIndex - 1) % everyN == 0
+        }
 
         // Bot bisa terjebak diam: misi menunjuk map LAIN (terukur di device — karakter di
         // Sograt Desert sedangkan sasarannya Comodo Cave), tapi tidak ada apa pun di layar
@@ -610,9 +634,10 @@ class DailyMissionRunner(
         // lastAction diperbarui setiap ada BUKTI kemajuan (sidik tracker berubah, Fly Wing
         // ditekan, tombol interaksi ditekan, cutscene dilewati) — jadi hitungannya adalah
         // "sudah berapa lama TIDAK ada kemajuan", bukan "sudah berapa lama misi berjalan".
+        var pollIndex = 0
         while (System.currentTimeMillis() - st.lastAction < SUBMIT_TIMEOUT_MS &&
                System.currentTimeMillis() - start < SUBMIT_HARD_CAP_MS) {
-            delay(SUBMIT_POLL_MS)
+            delay(nextSubmitPollDelayMs(st.lastAutoFightOn))
 
             // Captcha sedang ditangani GardenService -> tunggu bersih, jangan menyela.
             if (isCaptchaActive()) {
@@ -641,11 +666,16 @@ class DailyMissionRunner(
                     Log.d(TAG, "captcha terdeteksi saat menunggu Submit")
                     continue
                 }
+                pollIndex++
                 // Jalankan YOLO 1x pada frame yang sama (~20ms) untuk Auto-Fight, Fly Wing, dan Interact Hand.
-                val uiFrame = uiDetectorProvider()?.detectFrame(shot)
+                val cyanAutoOn = autoFightCyanRatio(shot) >= DailyMissionVision.AUTO_FIGHT_CYAN_RATIO
+                val uiFrame = if (shouldRunSubmitYolo(pollIndex, cyanAutoOn)) {
+                    uiDetectorProvider()?.detectFrame(shot)
+                } else {
+                    null
+                }
                 // Catat status tombol auto-fight setelah dipastikan shot masih milik kita.
-                st.lastAutoFightOn = uiFrame?.autoFightOn(0.50f)
-                    ?: (autoFightCyanRatio(shot) >= DailyMissionVision.AUTO_FIGHT_CYAN_RATIO)
+                st.lastAutoFightOn = uiFrame?.autoFightOn(0.50f) ?: cyanAutoOn
 
                 // 2. FLY WING DI TENGAH MISI (dicek langsung di frame yang sama, 0ms capture).
                 if (tryTapMidMissionFlyWing(shot, st, uiFrame)) continue

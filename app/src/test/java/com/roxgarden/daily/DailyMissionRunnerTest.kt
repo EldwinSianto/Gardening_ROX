@@ -2,6 +2,8 @@ package com.roxgarden.daily
 
 import com.roxgarden.daily.DailyMissionRunner.Companion.NudgeDecision
 import com.roxgarden.daily.DailyMissionRunner.Companion.TransportWait
+import com.roxgarden.daily.DailyMissionRunner.Companion.nextSubmitPollDelayMs
+import com.roxgarden.daily.DailyMissionRunner.Companion.shouldRunSubmitYolo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -161,5 +163,85 @@ class DailyMissionRunnerTest {
         // Papan yang misinya masih ada juga memuat "Quests refresh"; jangan disimpulkan selesai.
         assertFalse(DailyMissionRunner.isBoardAllDone("bountyquesttodaysmissionprogress010acceptallquestsrefreshat0500daily"))
         assertFalse(DailyMissionRunner.isBoardAllDone("questpartybackpackguildmount"))
+    }
+
+    // ---------- FlyWingController.shouldRunYoloOnPoll (Task 4: hemat inferensi YOLO) ----------
+
+    @Test
+    fun shouldRunYoloOnPoll_singleShotAlwaysRunsYolo() {
+        // timeoutMs = 0 berarti "cek sekali, jangan menunggu" -> YOLO langsung boleh.
+        assertTrue(FlyWingController.shouldRunYoloOnPoll(1, 0L, 0L))
+    }
+
+    @Test
+    fun shouldRunYoloOnPoll_skipsYoloOnEarlyPolls() {
+        // Poll awal (elapsed < 1380ms) bukan kelipatan everyN=6 -> cukup template matching.
+        for (poll in 1..5) {
+            assertFalse(
+                "poll #$poll awal seharusnya TANPA YOLO",
+                FlyWingController.shouldRunYoloOnPoll(poll, 100L * poll, 1500L)
+            )
+        }
+    }
+
+    @Test
+    fun shouldRunYoloOnPoll_runsYoloOnEveryNthPoll() {
+        // Poll ke-6 (kelipatan YOLO_FALLBACK_POLL_EVERY=6) -> fallback YOLO wajib jalan.
+        assertTrue(FlyWingController.shouldRunYoloOnPoll(6, 500L, 1500L))
+    }
+
+    @Test
+    fun shouldRunYoloOnPoll_runsYoloNearEndOfTimeout() {
+        // Mendekati akhir timeout (elapsed + 2*poll >= timeout) -> YOLO sebagai jaring terakhir.
+        assertTrue(FlyWingController.shouldRunYoloOnPoll(5, 1400L, 1500L))
+    }
+
+    @Test
+    fun shouldRunYoloOnPoll_invalidPollNumberNeverRunsYolo() {
+        // pollNumber <= 0 tidak valid -> jangan pernah memicu YOLO.
+        assertFalse(FlyWingController.shouldRunYoloOnPoll(0, 0L, 0L))
+        assertFalse(FlyWingController.shouldRunYoloOnPoll(-1, 100L, 1500L))
+    }
+
+    @Test
+    fun flyWingYoloFallbackThrottledDuringPollWindow() {
+        // Poll 0 tidak pernah memicu YOLO.
+        assertFalse(FlyWingController.shouldRunYoloOnPoll(0, 0L, 1500L))
+        // Poll 1 dengan timeoutMs=0 -> single-shot, selalu true.
+        assertTrue(FlyWingController.shouldRunYoloOnPoll(1, 0L, 0L))
+        // Poll 1..5 pada elapsed 0..600ms -> false (throttle aktif).
+        assertFalse(FlyWingController.shouldRunYoloOnPoll(1, 0L, 1500L))
+        assertFalse(FlyWingController.shouldRunYoloOnPoll(2, 100L, 1500L))
+        assertFalse(FlyWingController.shouldRunYoloOnPoll(3, 200L, 1500L))
+        assertFalse(FlyWingController.shouldRunYoloOnPoll(4, 400L, 1500L))
+        assertFalse(FlyWingController.shouldRunYoloOnPoll(5, 600L, 1500L))
+        // Poll 6 pada elapsed 600ms -> true (melewati batas throttle).
+        assertTrue(FlyWingController.shouldRunYoloOnPoll(6, 600L, 1500L))
+        // Poll 3 dekat akhir window (elapsed 1400ms) -> true.
+        assertTrue(FlyWingController.shouldRunYoloOnPoll(3, 1400L, 1500L))
+    }
+
+    @Test
+    fun nextSubmitPollDelayMs_throttlesWhenAutoFightOn() {
+        assertEquals(2000L, nextSubmitPollDelayMs(false))
+        assertEquals(DailyMissionRunner.SUBMIT_POLL_AUTOFIGHT_MS, nextSubmitPollDelayMs(true))
+    }
+
+    @Test
+    fun shouldRunSubmitYolo_throttlesOnlyWhenAutoFightCyanOn() {
+        // Saat auto-fight OFF, YOLO selalu jalan di setiap poll.
+        for (poll in 1..6) {
+            assertTrue("poll #$poll saat auto-fight OFF harus jalan YOLO", shouldRunSubmitYolo(poll, false))
+        }
+        // Saat auto-fight ON (everyN = 3): poll 1, 4, 7 true; 2, 3, 5, 6 false.
+        assertTrue(shouldRunSubmitYolo(1, true, 3))
+        assertFalse(shouldRunSubmitYolo(2, true, 3))
+        assertFalse(shouldRunSubmitYolo(3, true, 3))
+        assertTrue(shouldRunSubmitYolo(4, true, 3))
+        assertFalse(shouldRunSubmitYolo(5, true, 3))
+        assertFalse(shouldRunSubmitYolo(6, true, 3))
+        assertTrue(shouldRunSubmitYolo(7, true, 3))
+        // everyN <= 1 -> selalu jalan.
+        assertTrue(shouldRunSubmitYolo(2, true, 1))
     }
 }

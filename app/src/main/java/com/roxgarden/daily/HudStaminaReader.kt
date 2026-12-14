@@ -42,24 +42,30 @@ internal class HudStaminaReader(
     private fun secondBarBlueRatio(screen: Bitmap): Float {
         val w = screen.width
         val h = screen.height
+        if (w <= 0 || h <= 0) return 1f
         val x0 = (w * 0.125f).toInt().coerceIn(0, w - 1)
         val x1 = (w * 0.220f).toInt().coerceIn(x0, w - 1)
         val y0 = (h * 0.095f).toInt().coerceIn(0, h - 1)
         val y1 = (h * 0.125f).toInt().coerceIn(y0, h - 1)
+        val rw = x1 - x0 + 1
+        val rh = y1 - y0 + 1
+        val pixels = IntArray(rw * rh)
+        screen.getPixels(pixels, 0, rw, x0, y0, rw, rh)
         var blue = 0
         var total = 0
-        var y = y0
-        while (y <= y1) {
-            var x = x0
-            while (x <= x1) {
-                val px = screen.getPixel(x, y)
+        var dy = 0
+        while (dy < rh) {
+            val rowOff = dy * rw
+            var dx = 0
+            while (dx < rw) {
+                val px = pixels[rowOff + dx]
                 val r = (px shr 16) and 0xFF
                 val b = px and 0xFF
                 if (b > r + 40 && b > 130) blue++
                 total++
-                x += 3
+                dx += 3
             }
-            y += 2
+            dy += 2
         }
         return if (total > 0) blue.toFloat() / total else 1f
     }

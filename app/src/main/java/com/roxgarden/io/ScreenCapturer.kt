@@ -69,6 +69,7 @@ class ScreenCapturer(
     private var rootShellIn: BufferedReader? = null
     private var rawBuf: ByteArray? = null
     private var fullResCache: Bitmap? = null
+    private var capChmodDone = false
 
     private var mediaProjection: MediaProjection? = null
     private var imageReader: ImageReader? = null
@@ -129,6 +130,17 @@ class ScreenCapturer(
         /** Lebar kanonik mempertahankan aspek saat tinggi di-scale ke [canonH]. */
         internal fun canonicalWidth(w: Int, h: Int, canonH: Int = CANON_H): Int =
             if (h <= 0 || h == canonH) w else Math.round(w * canonH.toFloat() / h)
+
+        /**
+         * Bangun perintah capture untuk shell root persisten. `chmod 666` hanya dijalankan
+         * sekali sesudah shell dibuka agar tidak spawn proses chmod di setiap capture.
+         */
+        internal fun buildRootCaptureCommand(physId: Long, needChmod: Boolean): String =
+            if (needChmod) {
+                "screencap -d $physId > $CAP_TMP 2>/dev/null; chmod 666 $CAP_TMP; echo OK\n"
+            } else {
+                "screencap -d $physId > $CAP_TMP 2>/dev/null; echo OK\n"
+            }
     }
 
     // Cek root SEKALI. Tanpa guard ini, device non-root (cloud phone) memanggil `su` yang gagal
@@ -173,6 +185,7 @@ class ScreenCapturer(
         try { rootShellOut?.close() } catch (_: Throwable) {}
         try { rootShellIn?.close() } catch (_: Throwable) {}
         rootShellOut = null; rootShellIn = null; rootShell = null
+        capChmodDone = false
     }
 
     private fun rootShellReady(): Boolean {
@@ -200,7 +213,7 @@ class ScreenCapturer(
         val out = rootShellOut ?: return null
         val inp = rootShellIn ?: return null
         return try {
-            out.write("screencap -d $physId > $CAP_TMP 2>/dev/null; chmod 666 $CAP_TMP; echo OK\n")
+            out.write(buildRootCaptureCommand(physId, !capChmodDone))
             out.flush()
             val line = RootTouchInjector.readLineWithTimeout(inp, ROOT_CAPTURE_TIMEOUT_MS) { closeRootShell() }
             if (line?.trim() != "OK") {
@@ -208,6 +221,7 @@ class ScreenCapturer(
                 closeRootShell()
                 return null
             }
+            capChmodDone = true
             val f = File(CAP_TMP)
             val len = f.length().toInt()
             if (len < 16) return null
@@ -282,13 +296,18 @@ class ScreenCapturer(
 
     // Variance luminance (sampling kasar) — frame blank/hitam ≈ 0, layar game tinggi.
     fun frameVariance(b: Bitmap): Double {
+        val w = b.width
+        val h = b.height
+        if (w <= 0 || h <= 0) return 0.0
         val step = 32
+        val row = IntArray(w)
         var sum = 0.0; var sumSq = 0.0; var n = 0
         var y = 0
-        while (y < b.height) {
+        while (y < h) {
+            b.getPixels(row, 0, w, 0, y, w, 1)
             var x = 0
-            while (x < b.width) {
-                val p = b.getPixel(x, y)
+            while (x < w) {
+                val p = row[x]
                 val lum = ((p shr 16 and 0xff) + (p shr 8 and 0xff) + (p and 0xff)) / 3.0
                 sum += lum; sumSq += lum * lum; n++
                 x += step

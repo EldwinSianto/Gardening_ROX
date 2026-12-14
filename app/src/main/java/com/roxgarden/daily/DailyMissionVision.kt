@@ -3,6 +3,7 @@ package com.roxgarden.daily
 import android.graphics.Bitmap
 import android.util.Log
 import com.roxgarden.ocr.OcrProcessor
+import com.roxgarden.ocr.OcrRoiSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -130,13 +131,17 @@ internal class DailyMissionVision(
     private fun framesSimilar(a: Bitmap, b: Bitmap, threshold: Double = 6.0): Boolean {
         if (a.width != b.width || a.height != b.height) return false
         val w = a.width; val h = a.height
+        if (w <= 0 || h <= 0) return false
         val step = 24
         var sum = 0L; var n = 0
+        val rowA = IntArray(w); val rowB = IntArray(w)
         var y = 0
         while (y < h) {
+            a.getPixels(rowA, 0, w, 0, y, w, 1)
+            b.getPixels(rowB, 0, w, 0, y, w, 1)
             var x = 0
             while (x < w) {
-                val pa = a.getPixel(x, y); val pb = b.getPixel(x, y)
+                val pa = rowA[x]; val pb = rowB[x]
                 val la = (pa shr 16 and 0xff) + (pa shr 8 and 0xff) + (pa and 0xff)
                 val lb = (pb shr 16 and 0xff) + (pb shr 8 and 0xff) + (pb and 0xff)
                 sum += Math.abs(la - lb).toLong(); n++
@@ -360,7 +365,19 @@ internal class DailyMissionVision(
         val screen = captureStable() ?: return null
         val w = screen.width.toFloat(); val h = screen.height.toFloat()
         val res = try {
-            ocr.processImage(screen, includeAllConfidenceScores = true)
+            // ROI OCR: batasi area scan sesuai pita teks yang dicari
+            ocr.processRegion(
+                screen,
+                OcrRoiSpec(
+                    leftFrac = (minXFrac - 0.02f).coerceAtLeast(0f),
+                    topFrac = (minYFrac - 0.02f).coerceAtLeast(0f),
+                    rightFrac = 1.0f,
+                    bottomFrac = (maxYFrac + 0.02f).coerceAtMost(1f),
+                    scaleFactor = 1.0f,
+                    tag = "text_box"
+                ),
+                includeAllConfidenceScores = true
+            )
         } catch (t: Throwable) {
             Log.e(TAG, "OCR error: ${t.message}"); screen.recycle(); return null
         }
@@ -405,23 +422,28 @@ internal class DailyMissionVision(
      */
     private fun sampleModalPatch(bmp: Bitmap, cx: Float, cy: Float): IntArray {
         val w = bmp.width; val h = bmp.height
+        if (w <= 0 || h <= 0) return IntArray(0)
         val x0 = (cx.toInt() - 110).coerceIn(0, w - 1)
         val x1 = (cx.toInt() + 110).coerceIn(x0, w - 1)
         val y0 = (cy.toInt() - 180).coerceIn(0, h - 1)
         val y1 = (cy.toInt() + 20).coerceIn(y0, h - 1)
         val step = 8
-        val cols = (x1 - x0) / step + 1
-        val rows = (y1 - y0) / step + 1
+        val rw = x1 - x0 + 1
+        val rh = y1 - y0 + 1
+        val pixels = IntArray(rw * rh)
+        bmp.getPixels(pixels, 0, rw, x0, y0, rw, rh)
+        val cols = (rw - 1) / step + 1
+        val rows = (rh - 1) / step + 1
         val out = IntArray(cols * rows)
         var k = 0
-        var y = y0
-        while (y <= y1) {
-            var x = x0
-            while (x <= x1) {
-                out[k++] = bmp.getPixel(x, y)
-                x += step
+        var dy = 0
+        while (dy < rh) {
+            var dx = 0
+            while (dx < rw) {
+                out[k++] = pixels[dy * rw + dx]
+                dx += step
             }
-            y += step
+            dy += step
         }
         return out
     }
@@ -445,7 +467,19 @@ internal class DailyMissionVision(
         val screen = captureStable() ?: return false
         val w = screen.width.toFloat(); val h = screen.height.toFloat()
         val res = try {
-            ocr.processImage(screen, includeAllConfidenceScores = true)
+            // ROI OCR: batasi area scan ke sekitar tombol modal saja
+            ocr.processRegion(
+                screen,
+                OcrRoiSpec(
+                    leftFrac = (minXFrac - 0.03f).coerceAtLeast(0f),
+                    topFrac = (minYFrac - 0.03f).coerceAtLeast(0f),
+                    rightFrac = (maxXFrac + 0.03f).coerceAtMost(1f),
+                    bottomFrac = (maxYFrac + 0.03f).coerceAtMost(1f),
+                    scaleFactor = 1.0f,
+                    tag = "modal_btn"
+                ),
+                includeAllConfidenceScores = true
+            )
         } catch (t: Throwable) {
             Log.e(TAG, "OCR modal '$label' error: ${t.message}"); screen.recycle(); return false
         }
@@ -515,23 +549,28 @@ internal class DailyMissionVision(
     /** Rasio piksel biru-cyan terang pada tombol Auto-Fight. Tinggi (>=0.65) = sedang ON. */
     internal fun autoFightCyanRatio(screen: Bitmap): Float {
         val w = screen.width; val h = screen.height
+        if (w <= 0 || h <= 0) return 0f
         val x0 = (AUTO_FIGHT_RECT[0] * w).toInt().coerceIn(0, w - 1)
         val y0 = (AUTO_FIGHT_RECT[1] * h).toInt().coerceIn(0, h - 1)
         val x1 = (AUTO_FIGHT_RECT[2] * w).toInt().coerceIn(x0, w - 1)
         val y1 = (AUTO_FIGHT_RECT[3] * h).toInt().coerceIn(y0, h - 1)
+        val rw = x1 - x0 + 1
+        val rh = y1 - y0 + 1
+        val pixels = IntArray(rw * rh)
+        screen.getPixels(pixels, 0, rw, x0, y0, rw, rh)
         var cyan = 0; var total = 0
-        var y = y0
-        while (y <= y1) {
-            var x = x0
-            while (x <= x1) {
-                val p = screen.getPixel(x, y)
+        var dy = 0
+        while (dy < rh) {
+            var dx = 0
+            while (dx < rw) {
+                val p = pixels[dy * rw + dx]
                 val g = p shr 8 and 0xff
                 val b = p and 0xff
                 if (b > 160 && g > 130) cyan++
                 total++
-                x += 2
+                dx += 2
             }
-            y += 2
+            dy += 2
         }
         return if (total == 0) 0f else cyan.toFloat() / total
     }

@@ -445,4 +445,38 @@ class EndlessTowerRunnerTest {
         assertEquals(121, EndlessTowerRunner.resolveMonotonicFloor(null, 121))
         assertEquals(122, EndlessTowerRunner.resolveMonotonicFloor(122, 121))
     }
+
+    @Test
+    fun rgbToHsv_matchesStandardColorSpace() {
+        val hsv = FloatArray(3)
+        // Merah murni -> H=0, S=1, V=1
+        EndlessTowerRunner.rgbToHsv(255, 0, 0, hsv)
+        assertEquals(0f, hsv[0], 0.01f)
+        assertEquals(1f, hsv[1], 0.01f)
+        assertEquals(1f, hsv[2], 0.01f)
+
+        // Hijau murni -> H=120, S=1, V=1
+        EndlessTowerRunner.rgbToHsv(0, 255, 0, hsv)
+        assertEquals(120f, hsv[0], 0.01f)
+        assertEquals(1f, hsv[1], 0.01f)
+        assertEquals(1f, hsv[2], 0.01f)
+
+        // Biru murni -> H=240, S=1, V=1
+        EndlessTowerRunner.rgbToHsv(0, 0, 255, hsv)
+        assertEquals(240f, hsv[0], 0.01f)
+        assertEquals(1f, hsv[1], 0.01f)
+        assertEquals(1f, hsv[2], 0.01f)
+
+        // Oranye portal -> H di 12..26, S >= 0.72, V >= 0.62
+        EndlessTowerRunner.rgbToHsv(255, 110, 20, hsv)
+        assertTrue("H=${hsv[0]} harus di 12..26", hsv[0] in 12f..26f)
+        assertTrue("S=${hsv[1]} harus >= 0.72", hsv[1] >= 0.72f)
+        assertTrue("V=${hsv[2]} harus >= 0.62", hsv[2] >= 0.62f)
+
+        // Abu-abu -> H=0, S=0
+        EndlessTowerRunner.rgbToHsv(128, 128, 128, hsv)
+        assertEquals(0f, hsv[0], 0.01f)
+        assertEquals(0f, hsv[1], 0.01f)
+        assertEquals(128f / 255f, hsv[2], 0.01f)
+    }
 }

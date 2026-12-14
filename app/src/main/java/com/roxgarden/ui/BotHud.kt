@@ -42,6 +42,24 @@ class BotHud(
         // Geometri panel & MASK_X/MASK_Y sengaja TIDAK diubah — memperbesar panel berarti
         // memperbesar area yang dihitamkan dari capture, bisa menelan teks yang perlu OCR.
         private const val MAX_LINES = 2
+
+        internal const val STATS_MIN_INTERVAL_MS = 2000L
+
+        /**
+         * Batasi frekuensi redraw baris timing HUD (window full-screen overlay) agar tidak
+         * memicu invalidate/compositor di setiap frame capture.
+         */
+        internal fun shouldUpdateStatsHud(
+            nowMs: Long,
+            lastUpdateMs: Long,
+            newText: String,
+            oldText: String,
+            minIntervalMs: Long = STATS_MIN_INTERVAL_MS
+        ): Boolean {
+            if (newText == oldText) return false
+            if (oldText.isEmpty()) return true
+            return (nowMs - lastUpdateMs) >= minIntervalMs
+        }
     }
 
     private data class TapMark(val xFrac: Float, val yFrac: Float, val expireAt: Long)
@@ -58,6 +76,7 @@ class BotHud(
     private val lines = ArrayDeque<String>()   // baris terbaru di depan
     private val marks = mutableListOf<TapMark>()
     @Volatile private var statsLine = ""       // baris timing permanen (paling bawah panel)
+    @Volatile private var lastStatsUpdateMs = 0L
 
     private var usedWm: WindowManager? = null
 
@@ -130,8 +149,10 @@ class BotHud(
      * adb ini satu-satunya cara membaca biaya tiap langkah saat bot jalan.
      */
     fun stats(text: String) {
-        if (statsLine == text) return
+        val now = System.currentTimeMillis()
+        if (!shouldUpdateStatsHud(now, lastStatsUpdateMs, text, statsLine)) return
         statsLine = text
+        lastStatsUpdateMs = now
         view?.post { view?.invalidate() }
     }
 
@@ -186,7 +207,7 @@ class BotHud(
                     canvas.drawCircle(cx, cy, 6f, markPaint)
                 }
             }
-            if (synchronized(marks) { marks.isNotEmpty() }) postInvalidateDelayed(120)
+            if (synchronized(marks) { marks.isNotEmpty() }) postInvalidateDelayed(250)
         }
     }
 }

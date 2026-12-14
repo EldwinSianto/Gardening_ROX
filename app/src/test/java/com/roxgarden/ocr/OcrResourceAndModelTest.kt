@@ -1,5 +1,6 @@
 package com.roxgarden.ocr
 
+import com.roxgarden.core.OrtSessionConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -317,5 +318,138 @@ class OcrResourceAndModelTest {
             block = { fail("block should not execute after close"); "unreachable" }
         )
         assertEquals("fallback", result)
+    }
+
+    // ── Task 1: OrtSessionConfig.recommendedIntraOpThreads (hemat CPU) ─────────
+
+    @Test
+    fun recommendedIntraOpThreads_capsToOneForSmallCoreCounts() {
+        // <= 3 core (emulator/cloud phone 2-core): 1 thread saja agar tidak berebut core dengan ROX.
+        assertEquals(1, OrtSessionConfig.recommendedIntraOpThreads(0))
+        assertEquals(1, OrtSessionConfig.recommendedIntraOpThreads(1))
+        assertEquals(1, OrtSessionConfig.recommendedIntraOpThreads(2))
+        assertEquals(1, OrtSessionConfig.recommendedIntraOpThreads(3))
+    }
+
+    @Test
+    fun recommendedIntraOpThreads_capsAtTwoForLargerCoreCounts() {
+        // >= 4 core: maksimal 2 thread intra-op (core/2, di-cap 2).
+        assertEquals(2, OrtSessionConfig.recommendedIntraOpThreads(4))
+        assertEquals(2, OrtSessionConfig.recommendedIntraOpThreads(6))
+        assertEquals(2, OrtSessionConfig.recommendedIntraOpThreads(8))
+    }
+
+    // ── Task 2: OcrProcessor.selectRotatedIndices (hindari double-OCR) ─────────
+
+    @Test
+    fun selectRotatedIndices_emptyInputsReturnEmpty() {
+        assertEquals(emptyList<Int>(), OcrProcessor.selectRotatedIndices(emptyList(), emptyList()))
+        assertEquals(emptyList<Int>(), OcrProcessor.selectRotatedIndices(listOf(0, 1), emptyList()))
+        assertEquals(emptyList<Int>(), OcrProcessor.selectRotatedIndices(emptyList(), listOf(true, false)))
+    }
+
+    @Test
+    fun selectRotatedIndices_allFalseReturnsEmpty() {
+        // Tidak ada yang diputar -> tidak ada recognizeText() kedua sama sekali.
+        assertEquals(
+            emptyList<Int>(),
+            OcrProcessor.selectRotatedIndices(listOf(0, 1, 2), listOf(false, false, false))
+        )
+    }
+
+    @Test
+    fun selectRotatedIndices_mixedFlagsKeepsOnlyRotatedInOrder() {
+        assertEquals(
+            listOf(1, 3),
+            OcrProcessor.selectRotatedIndices(listOf(0, 1, 2, 3), listOf(false, true, false, true))
+        )
+        // Urutan indeks mengikuti list indices, bukan urutan flag.
+        assertEquals(
+            listOf(7, 2),
+            OcrProcessor.selectRotatedIndices(listOf(7, 2), listOf(true, true))
+        )
+    }
+
+    @Test
+    fun selectRotatedIndices_mismatchedSizesHandledSafely() {
+        // Ukuran berbeda -> hanya irisan terpendek yang diproses, tanpa exception.
+        assertEquals(
+            listOf(1),
+            OcrProcessor.selectRotatedIndices(listOf(0, 1, 2), listOf(false, true))
+        )
+        assertEquals(
+            listOf(1),
+            OcrProcessor.selectRotatedIndices(listOf(0, 1), listOf(false, true, true))
+        )
+    }
+
+    // ── Tahap 2A: TextRecognizer.computeTargetWidth ──────────────────────────
+
+    @Test
+    fun computeTargetWidth_clampsShortTextsAndAlignsMultipleOf8() {
+        // Rasio pendek (0.5f) -> di bawah minWidth, clamp ke 96 (kelipatan 8)
+        assertEquals(96, TextRecognizer.computeTargetWidth(0.5f))
+
+        // Rasio 2.0f -> ceil(48*2)+16 = 112 (sudah kelipatan 8)
+        assertEquals(112, TextRecognizer.computeTargetWidth(2.0f))
+
+        // Rasio 3.0f -> ceil(48*3)+16 = 160 (sudah kelipatan 8)
+        assertEquals(160, TextRecognizer.computeTargetWidth(3.0f))
+
+        // Rasio 7.0f -> ceil(48*7)+16 = 352 (melebihi 320, tetap kelipatan 8)
+        assertEquals(352, TextRecognizer.computeTargetWidth(7.0f))
+
+        // Rasio ganjil 2.1f -> ceil(48*2.1)+16 = ceil(100.8)+16 = 101+16 = 117 -> align ke 120
+        assertEquals(120, TextRecognizer.computeTargetWidth(2.1f))
+    }
+
+    // ── Tahap 2A: TextDetector.extractComponentHullInputs ────────────────────
+
+    @Test
+    fun extractComponentHullInputs_extractsSortedBlobsAndSkipsNoise() {
+        // Buat probMap 12x10 (flat FloatArray)
+        val width = 12
+        val height = 10
+        val prob = FloatArray(width * height)
+
+        // Blob A: persegi panjang 4x3 di x=1..4, y=1..3 (12 piksel, nilai 0.9f)
+        for (y in 1..3) {
+            for (x in 1..4) {
+                prob[y * width + x] = 0.9f
+            }
+        }
+
+        // Blob B: persegi panjang 2x3 di x=8..9, y=5..7 (6 piksel, nilai 0.8f)
+        for (y in 5..7) {
+            for (x in 8..9) {
+                prob[y * width + x] = 0.8f
+            }
+        }
+
+        // Noise: 2 piksel di x=0, y=8..9 (nilai 0.9f, < 4 piksel -> harus di-skip)
+        prob[8 * width + 0] = 0.9f
+        prob[9 * width + 0] = 0.9f
+
+        val components = TextDetector.extractComponentHullInputs(prob, width, height)
+
+        // Harus ada 2 komponen, diurutkan berdasarkan ukuran descending
+        assertEquals(2, components.size)
+        assertEquals(12, components[0].first) // Blob A (12 piksel)
+        assertEquals(6, components[1].first)  // Blob B (6 piksel)
+
+        // Periksa titik extrema baris untuk Blob A:
+        // 3 baris (y=1..3), masing-masing 2 titik (min & max X) = 6 titik total
+        val blobAPoints = components[0].second
+        assertTrue("Titik extrema blob A harus <= 6", blobAPoints.size <= 6)
+
+        // Min/max X = 1..4, min/max Y = 1..3 (Pair<Int, Int> murni JVM, tanpa stub PointF)
+        val minX = blobAPoints.minOf { it.first }
+        val maxX = blobAPoints.maxOf { it.first }
+        val minY = blobAPoints.minOf { it.second }
+        val maxY = blobAPoints.maxOf { it.second }
+        assertEquals(1, minX)
+        assertEquals(4, maxX)
+        assertEquals(1, minY)
+        assertEquals(3, maxY)
     }
 }

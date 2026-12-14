@@ -1,9 +1,11 @@
 package com.roxgarden.io
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.roxgarden.ui.BotHud
 
 class ScreenCapturerTest {
 
@@ -104,5 +106,28 @@ class ScreenCapturerTest {
         assertEquals(1600, ScreenCapturer.canonicalWidth(2400, 1080))
         assertEquals(800, ScreenCapturer.canonicalWidth(800, 0))
         assertEquals(800, ScreenCapturer.canonicalWidth(800, -5))
+    }
+
+    @Test
+    fun buildRootCaptureCommand_runsChmodOnlyWhenNeeded() {
+        val withChmod = ScreenCapturer.buildRootCaptureCommand(42L, needChmod = true)
+        assertTrue(withChmod.contains("screencap -d 42"))
+        assertTrue(withChmod.contains("chmod 666"))
+
+        val withoutChmod = ScreenCapturer.buildRootCaptureCommand(42L, needChmod = false)
+        assertTrue(withoutChmod.contains("screencap -d 42"))
+        assertFalse(withoutChmod.contains("chmod"))
+    }
+
+    @Test
+    fun botHudStatsThrottle_rules() {
+        // Teks sama -> tidak perlu redraw.
+        assertFalse(BotHud.shouldUpdateStatsHud(5000L, 0L, "cap 50ms", "cap 50ms"))
+        // Baris pertama (oldText kosong) -> selalu tampil segera.
+        assertTrue(BotHud.shouldUpdateStatsHud(100L, 0L, "cap 50ms", ""))
+        // Di bawah interval minimum 2000ms -> ditahan.
+        assertFalse(BotHud.shouldUpdateStatsHud(1500L, 100L, "cap 60ms", "cap 50ms"))
+        // Mencapai/melewati interval minimum -> boleh redraw.
+        assertTrue(BotHud.shouldUpdateStatsHud(2100L, 100L, "cap 60ms", "cap 50ms"))
     }
 }

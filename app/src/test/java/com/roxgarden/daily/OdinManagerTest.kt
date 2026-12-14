@@ -165,4 +165,66 @@ class OdinManagerTest {
         // Huruf 'o' yang tidak diikuti '/' tidak diganti.
         assertEquals("Odin", OdinManager.LEADING_O_SLASH_REGEX.replace("Odin", "0"))
     }
+
+    // ---------- shouldCheckDeathResurrectOcr (Task 3: hemat OCR saat HUD hidup) ----------
+
+    @Test
+    fun shouldCheckDeathResurrectOcr_skippedWhenHudHpBarVisible() {
+        // Bar HP hijau terlihat -> karakter terbukti hidup, OCR "Resurrect" tidak perlu.
+        assertFalse(OdinManager.shouldCheckDeathResurrectOcr(true))
+    }
+
+    @Test
+    fun shouldCheckDeathResurrectOcr_runsWhenHudHpBarMissing() {
+        // Tanpa bar HP -> mungkin mati, OCR pojok kanan-bawah wajib dijalankan.
+        assertTrue(OdinManager.shouldCheckDeathResurrectOcr(false))
+    }
+
+    // ---------- shouldReadHuntHudOdin (Task 3: OCR Odin berkala tiap 4 poll) ----------
+
+    @Test
+    fun shouldReadHuntHudOdin_readsFirstPollThenEveryFourth() {
+        // Poll pertama selalu dibaca, lalu berkala setiap HUNT_ODIN_OCR_EVERY (=4) poll.
+        val expected = mapOf(
+            1 to true, 2 to false, 3 to false, 4 to false,
+            5 to true, 6 to false, 7 to false, 8 to false,
+            9 to true
+        )
+        expected.forEach { (poll, should) ->
+            assertEquals(
+                "poll #$poll seharusnya OCR=$should",
+                should,
+                OdinManager.shouldReadHuntHudOdin(poll)
+            )
+        }
+    }
+
+    @Test
+    fun shouldReadHuntHudOdin_customEveryN() {
+        // everyN custom tetap membaca poll pertama lalu kelipatannya.
+        assertTrue(OdinManager.shouldReadHuntHudOdin(1, everyN = 3))
+        assertTrue(OdinManager.shouldReadHuntHudOdin(4, everyN = 3))
+        assertFalse(OdinManager.shouldReadHuntHudOdin(5, everyN = 3))
+    }
+
+    @Test
+    fun shouldCheckDeathResurrectOcr_skipsWhenHpBarVisible() {
+        // Jika HP bar terlihat, OCR death/resurrect dilewati.
+        assertFalse(OdinManager.shouldCheckDeathResurrectOcr(true))
+        assertTrue(OdinManager.shouldCheckDeathResurrectOcr(false))
+    }
+
+    @Test
+    fun shouldReadHuntHudOdin_readsFirstPollThenPeriodically() {
+        // Poll pertama selalu dibaca, lalu setiap kelipatan everyN (default 4).
+        assertTrue(OdinManager.shouldReadHuntHudOdin(1))
+        assertFalse(OdinManager.shouldReadHuntHudOdin(2))
+        assertFalse(OdinManager.shouldReadHuntHudOdin(3))
+        assertFalse(OdinManager.shouldReadHuntHudOdin(4))
+        assertTrue(OdinManager.shouldReadHuntHudOdin(5))
+        assertFalse(OdinManager.shouldReadHuntHudOdin(6))
+        assertFalse(OdinManager.shouldReadHuntHudOdin(7))
+        assertFalse(OdinManager.shouldReadHuntHudOdin(8))
+        assertTrue(OdinManager.shouldReadHuntHudOdin(9))
+    }
 }

@@ -63,13 +63,17 @@ internal object GardenFrameHelper {
     fun framesSimilar(a: Bitmap, b: Bitmap, threshold: Double = 6.0): Boolean {
         if (a.width != b.width || a.height != b.height) return false
         val w = a.width; val h = a.height
+        if (w <= 0 || h <= 0) return true
         val step = 24
         var sum = 0L; var n = 0
+        val rowA = IntArray(w); val rowB = IntArray(w)
         var y = 0
         while (y < h) {
+            a.getPixels(rowA, 0, w, 0, y, w, 1)
+            b.getPixels(rowB, 0, w, 0, y, w, 1)
             var x = 0
             while (x < w) {
-                val pa = a.getPixel(x, y); val pb = b.getPixel(x, y)
+                val pa = rowA[x]; val pb = rowB[x]
                 val la = (pa shr 16 and 0xff) + (pa shr 8 and 0xff) + (pa and 0xff)
                 val lb = (pb shr 16 and 0xff) + (pb shr 8 and 0xff) + (pb and 0xff)
                 sum += kotlin.math.abs(la - lb); n++

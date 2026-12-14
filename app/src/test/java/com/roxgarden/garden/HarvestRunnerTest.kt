@@ -97,4 +97,14 @@ class HarvestRunnerTest {
     fun nextPollWaitMs_pastBoundary_returnsNear() {
         assertEquals(300L, HarvestRunner.nextPollWaitMs(3000L, 3500L))
     }
+
+    // ---- shouldCheckObtainedToastOcr ----
+
+    @Test
+    fun shouldCheckObtainedToastOcr_checksFirstThenEveryThirdPoll() {
+        val expected = listOf(true, false, false, true, false, false, true)
+        for (i in 1..7) {
+            assertEquals("poll $i", expected[i - 1], HarvestRunner.shouldCheckObtainedToastOcr(i))
+        }
+    }
 }

@@ -596,20 +596,21 @@ class GuildOrderRunner(
 
     /** Hitung rasio piksel emas pada area ikon koin (kebal latar abu-abu lavender). */
     private fun measureGoldCoinRatio(screen: Bitmap): Pair<Boolean, Float> {
+        if (screen.width <= 0 || screen.height <= 0) return false to 0f
         val x0 = (screen.width * PURCHASE_COIN_RECT[0]).toInt().coerceIn(0, screen.width - 1)
         val y0 = (screen.height * PURCHASE_COIN_RECT[1]).toInt().coerceIn(0, screen.height - 1)
         val x1 = (screen.width * PURCHASE_COIN_RECT[2]).toInt().coerceIn(x0, screen.width - 1)
         val y1 = (screen.height * PURCHASE_COIN_RECT[3]).toInt().coerceIn(y0, screen.height - 1)
-        var goldCount = 0; var totalCount = 0
-        for (y in y0..y1) {
-            for (x in x0..x1) {
-                val px = screen.getPixel(x, y)
-                val r = (px shr 16) and 0xff
-                val g = (px shr 8) and 0xff
-                val b = px and 0xff
-                if (isGoldZenyPixel(r, g, b)) goldCount++
-                totalCount++
-            }
+        val rw = x1 - x0 + 1; val rh = y1 - y0 + 1
+        val pixels = IntArray(rw * rh)
+        screen.getPixels(pixels, 0, rw, x0, y0, rw, rh)
+        var goldCount = 0
+        val totalCount = pixels.size
+        for (px in pixels) {
+            val r = (px shr 16) and 0xff
+            val g = (px shr 8) and 0xff
+            val b = px and 0xff
+            if (isGoldZenyPixel(r, g, b)) goldCount++
         }
         val goldRatio = if (totalCount > 0) goldCount.toFloat() / totalCount else 0f
         return (goldRatio >= GOLD_ZENY_PIXEL_RATIO) to goldRatio

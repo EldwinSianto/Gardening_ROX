@@ -90,7 +90,7 @@ class HarvestRunner(
 
         private const val NOOP_TAP_THRESHOLD = 2
         private const val TAP_HOLD_MS = 15_000L
-        private const val FAST_PATH_MAX_STREAK = 3
+        private const val FAST_PATH_MAX_STREAK = 8
 
         internal const val POLL_COARSE_MS = 800L
         internal const val POLL_NEAR_MS = 300L
@@ -106,6 +106,17 @@ class HarvestRunner(
 
         internal fun backoffPickup(learned: Long): Long =
             (learned + PICKUP_BACKOFF_MS).coerceAtMost(DELAY_AFTER_GATHER)
+
+        internal const val OBTAINED_OCR_EVERY = 3
+
+        /**
+         * Batasi OCR banner "Obtained" di loop tunggu cast (poll 300ms):
+         * cek langsung pada poll pertama setelah melewati obtainedAfterMs, lalu tiap [everyN] poll (~900ms).
+         */
+        internal fun shouldCheckObtainedToastOcr(
+            obtainedPollCount: Int,
+            everyN: Int = OBTAINED_OCR_EVERY
+        ): Boolean = obtainedPollCount <= 1 || (everyN > 0 && (obtainedPollCount - 1) % everyN == 0)
 
         /** Kadens poll adaptif saat menunggu tombol orb muncul kembali (cast selesai). */
         internal fun nextPollWaitMs(castFloorMs: Long, elapsedSinceTapMs: Long): Long {
@@ -258,6 +269,7 @@ class HarvestRunner(
         val obtainedAfterMs =
             if (castFloor > 0) maxOf(castFloor - 500, 1000L) else OBTAINED_MIN_ELAPSED_MS
         var occludedByBanner = false
+        var obtainedPollCount = 0
         while (System.currentTimeMillis() - start < 15_000) {
             val wait = nextPollWaitMs(castFloor, System.currentTimeMillis() - tapAt)
             delay(wait)
@@ -266,10 +278,13 @@ class HarvestRunner(
             poll++
             val found = screenAnalyzer.findOrb(s) != null
             if (found) { s.recycle(); reappeared = true; break }
-            if (System.currentTimeMillis() - tapAt >= obtainedAfterMs &&
-                GardenScreenAnalyzer.isObtainedToast(screenAnalyzer.readCenterBand(s))) {
-                Log.d(TAG, "banner 'Obtained' terbaca → panen selesai walau orb tertutup")
-                s.recycle(); reappeared = true; occludedByBanner = true; break
+            if (System.currentTimeMillis() - tapAt >= obtainedAfterMs) {
+                obtainedPollCount++
+                if (shouldCheckObtainedToastOcr(obtainedPollCount) &&
+                    GardenScreenAnalyzer.isObtainedToast(screenAnalyzer.readCenterBand(s))) {
+                    Log.d(TAG, "banner 'Obtained' terbaca → panen selesai walau orb tertutup")
+                    s.recycle(); reappeared = true; occludedByBanner = true; break
+                }
             }
             val ocrEvery = if (captchaSolver.confirmTemplate() != null) 6 else 2
             if (captchaSolver.interceptCaptcha(s, forceOcr = poll % ocrEvery == 0)) return

@@ -92,6 +92,10 @@ class EndlessTowerRunner(
     companion object {
         private const val TAG = "EndlessTower"
 
+        // Interval polling loop analog (samakan dengan delay(80) pada loop analog HOLD)
+        // agar fastColor maupun fallback detectFrame tidak busy-spin 100% CPU tanpa tidur.
+        internal const val ANALOG_PORTAL_POLL_MS = 80L
+
         // --- Koordinat kanonik 1280x720 (terverifikasi live di MuMu) ---
         private const val CARNIVAL_X = 0.697f          // 892 / 1280
         private const val CARNIVAL_Y = 0.060f          // 43 / 720
@@ -233,13 +237,17 @@ class EndlessTowerRunner(
             val x1 = (w * 0.225f).toInt().coerceIn(x0 + 1, w)
             val y0 = (h * 0.052f).toInt().coerceIn(0, h - 1)
             val y1 = (h * 0.076f).toInt().coerceIn(y0 + 1, h)
+            val rw = x1 - x0; val rh = y1 - y0
+            if (rw <= 0 || rh <= 0) return false
+            val pixels = IntArray(rw * rh)
+            bmp.getPixels(pixels, 0, rw, x0, y0, rw, rh)
             var greenCnt = 0
-            for (y in y0 until y1 step 2) {
-                for (x in x0 until x1 step 2) {
-                    val px = bmp.getPixel(x, y)
-                    val r = Color.red(px)
-                    val g = Color.green(px)
-                    val b = Color.blue(px)
+            for (dy in 0 until rh step 2) {
+                for (dx in 0 until rw step 2) {
+                    val px = pixels[dy * rw + dx]
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
                     if (g >= 100 && (g - b) >= 40 && g >= r + 10) {
                         greenCnt++
                         if (greenCnt >= 12) return false
@@ -446,12 +454,18 @@ class EndlessTowerRunner(
             var bestY = FLOOR_1_BTN_Y
             for (yFrac in FLOOR_PICKER_YS) {
                 val cy = (h * yFrac).toInt()
+                val sx0 = (cx - halfW).coerceAtLeast(0); val sx1 = (cx + halfW).coerceAtMost(w)
+                val sy0 = (cy - halfH).coerceAtLeast(0); val sy1 = (cy + halfH).coerceAtMost(h)
+                val rw = sx1 - sx0; val rh = sy1 - sy0
+                if (rw <= 0 || rh <= 0) continue
+                val pixels = IntArray(rw * rh)
+                bmp.getPixels(pixels, 0, rw, sx0, sy0, rw, rh)
                 var blueCnt = 0
-                for (y in (cy - halfH).coerceAtLeast(0) until (cy + halfH).coerceAtMost(h) step 2) {
-                    for (x in (cx - halfW).coerceAtLeast(0) until (cx + halfW).coerceAtMost(w) step 2) {
-                        val px = bmp.getPixel(x, y)
-                        val r = Color.red(px)
-                        val b = Color.blue(px)
+                for (dy in 0 until rh step 2) {
+                    for (dx in 0 until rw step 2) {
+                        val px = pixels[dy * rw + dx]
+                        val r = (px shr 16) and 0xFF
+                        val b = px and 0xFF
                         if (b >= 145 && (b - r) >= 45) blueCnt++
                     }
                 }
@@ -511,6 +525,26 @@ class EndlessTowerRunner(
             return min(blueCoins / ANGELING_COIN_COST, remainingStock)
         }
 
+        /** Konversi RGB (0..255) ke HSV (hue 0..360, sat 0..1, val 0..1) tanpa JNI Color.RGBToHSV. */
+        internal fun rgbToHsv(r: Int, g: Int, b: Int, out: FloatArray) {
+            val maxC = maxOf(r, g, b)
+            val minC = minOf(r, g, b)
+            val delta = maxC - minC
+            out[2] = maxC / 255f
+            out[1] = if (maxC == 0) 0f else delta.toFloat() / maxC
+            if (delta == 0) {
+                out[0] = 0f
+                return
+            }
+            var h = when (maxC) {
+                r -> 60f * ((g - b).toFloat() / delta)
+                g -> 60f * (2f + (b - r).toFloat() / delta)
+                else -> 60f * (4f + (r - g).toFloat() / delta)
+            }
+            if (h < 0f) h += 360f
+            out[0] = h
+        }
+
         /**
          * Deteksi pusat portal berwarna (Biru, Merah, Oranye, Hijau) di arena 3D Boss Floor.
          * Mengembalikan centroid klaster piksel portal terbesar dalam fraksi layar (0..1),
@@ -530,6 +564,11 @@ class EndlessTowerRunner(
             val y1 = (h * 0.88f).toInt()
             val step = max(2, w / 320)
 
+            val rw = x1 - x0
+            if (rw <= 0) return null
+            val row = IntArray(rw)
+            val invW = 1f / w; val invH = 1f / h
+
             var blueSumX = 0L; var blueSumY = 0L; var blueCnt = 0
             var redSumX = 0L; var redSumY = 0L; var redCnt = 0
             var orangeSumX = 0L; var orangeSumY = 0L; var orangeCnt = 0
@@ -538,46 +577,52 @@ class EndlessTowerRunner(
             val hsv = FloatArray(3)
             var y = y0
             while (y < y1) {
+                val fy = y * invH
+                if (fy <= 0.28f) {
+                    y += step
+                    continue
+                }
+                bmp.getPixels(row, 0, rw, x0, y, rw, 1)
                 var x = x0
                 while (x < x1) {
                     // Lewati area kotak objective kanan-tengah, minimap, banner news, tubuh/aura karakter, bar HP/SP, chat & skill wheel
-                    val fx = x.toFloat() / w
-                    val fy = y.toFloat() / h
+                    val fx = x * invW
                     val inObjectiveBox = fx >= 0.65f && fy <= 0.44f
                     val inMinimapArea = fx >= 0.80f && fy <= 0.31f
-                    val inNewsBanner = fy <= 0.28f
                     val inCharBodyAura = fx in 0.43f..0.57f && fy in 0.40f..0.585f
                     val inCharHpSpBar = fx in 0.44f..0.56f && fy in 0.61f..0.68f
                     val inChatBox = fx in 0.34f..0.66f && fy >= 0.74f
                     val inSkillWheel = fx >= 0.72f && fy >= 0.56f
                     val inBottomLeftBtn = fx <= 0.07f && fy >= 0.74f
-                    if (!inObjectiveBox && !inMinimapArea && !inNewsBanner && !inCharBodyAura &&
+                    if (!inObjectiveBox && !inMinimapArea && !inCharBodyAura &&
                         !inCharHpSpBar && !inChatBox && !inSkillWheel && !inBottomLeftBtn) {
-                        val px = bmp.getPixel(x, y)
-                        val r = Color.red(px)
-                        val g = Color.green(px)
-                        val b = Color.blue(px)
-                        Color.RGBToHSV(r, g, b, hsv)
-                        val hue = hsv[0]
-                        val sat = hsv[1]
-                        val v = hsv[2]
-                        if (sat >= 0.58f && v >= 0.62f) {
-                            when {
-                                // Biru-cyan / biru-ungu bercahaya (portal biru Boss & portal keluar lantai 21/41/61)
-                                hue in 192f..255f && b >= 190 && v >= 0.68f -> {
-                                    blueSumX += x; blueSumY += y; blueCnt++
-                                }
-                                // Oranye bercahaya (portal oranye — ketat agar TIDAK kena peti harta emas kuning g>=170)
-                                hue in 12f..26f && r >= 225 && g in 70..150 && b <= 65 && sat >= 0.72f -> {
-                                    orangeSumX += x; orangeSumY += y; orangeCnt++
-                                }
-                                // Hijau bercahaya (portal hijau)
-                                hue in 95f..155f && g >= 180 -> {
-                                    greenSumX += x; greenSumY += y; greenCnt++
-                                }
-                                // Merah cerah (portal merah — lebih ketat agar tidak kena karpet merah gelap)
-                                (hue <= 12f || hue >= 348f) && r >= 215 && sat >= 0.72f && v >= 0.78f -> {
-                                    redSumX += x; redSumY += y; redCnt++
+                        val px = row[x - x0]
+                        val r = (px shr 16) and 0xFF
+                        val g = (px shr 8) and 0xFF
+                        val b = px and 0xFF
+                        if (maxOf(r, g, b) >= 158) {
+                            rgbToHsv(r, g, b, hsv)
+                            val hue = hsv[0]
+                            val sat = hsv[1]
+                            val v = hsv[2]
+                            if (sat >= 0.58f && v >= 0.62f) {
+                                when {
+                                    // Biru-cyan / biru-ungu bercahaya (portal biru Boss & portal keluar lantai 21/41/61)
+                                    hue in 192f..255f && b >= 190 && v >= 0.68f -> {
+                                        blueSumX += x; blueSumY += y; blueCnt++
+                                    }
+                                    // Oranye bercahaya (portal oranye — ketat agar TIDAK kena peti harta emas kuning g>=170)
+                                    hue in 12f..26f && r >= 225 && g in 70..150 && b <= 65 && sat >= 0.72f -> {
+                                        orangeSumX += x; orangeSumY += y; orangeCnt++
+                                    }
+                                    // Hijau bercahaya (portal hijau)
+                                    hue in 95f..155f && g >= 180 -> {
+                                        greenSumX += x; greenSumY += y; greenCnt++
+                                    }
+                                    // Merah cerah (portal merah — lebih ketat agar tidak kena karpet merah gelap)
+                                    (hue <= 12f || hue >= 348f) && r >= 215 && sat >= 0.72f && v >= 0.78f -> {
+                                        redSumX += x; redSumY += y; redCnt++
+                                    }
                                 }
                             }
                         }
@@ -703,15 +748,21 @@ class EndlessTowerRunner(
             val y0 = (h * 0.075f).toInt()
             val y1 = (h * 0.285f).toInt()
 
+            val rw = x1 - x0; val rh = y1 - y0
+            if (rw <= 0 || rh <= 0) return null
+            val pixels = IntArray(rw * rh)
+            bmp.getPixels(pixels, 0, rw, x0, y0, rw, rh)
+
             var yelX = 0L; var yelY = 0L; var yelCnt = 0
             var redX = 0L; var redY = 0L; var redCnt = 0
 
-            for (y in y0 until y1 step 2) {
-                for (x in x0 until x1 step 2) {
-                    val px = bmp.getPixel(x, y)
-                    val r = Color.red(px)
-                    val g = Color.green(px)
-                    val b = Color.blue(px)
+            for (dy in 0 until rh step 2) {
+                for (dx in 0 until rw step 2) {
+                    val px = pixels[dy * rw + dx]
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    val x = x0 + dx; val y = y0 + dy
                     if (r >= 210 && g >= 180 && b <= 90) {
                         yelX += x; yelY += y; yelCnt++
                     } else if (r >= 195 && g <= 70 && b <= 70) {
@@ -1737,6 +1788,8 @@ class EndlessTowerRunner(
                     var missedFrames = 0
                     var tick = 0
                     while (isRunning() && System.currentTimeMillis() - startMs < 5000L) {
+                        // Tidur dulu di awal iterasi supaya jalur continue (cur == null) pun tidak busy-spin.
+                        delay(ANALOG_PORTAL_POLL_MS)
                         tick++
                         val b = capture() ?: break
                         // Tracking ~10Hz memakai detektor warna super cepat (~6ms) terkunci pada warna portal target
