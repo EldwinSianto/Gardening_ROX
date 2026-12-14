@@ -252,4 +252,119 @@ class OdinManagerTest {
         assertTrue(OdinManager.isRecommendedPanelHeaderText("recommendedtrainingpoints"))
         assertFalse(OdinManager.isRecommendedPanelHeaderText("215132ms32847656740news"))
     }
+
+    // ---------- isPathfindingText ----------
+
+    @Test
+    fun isPathfindingText_detectsPathfindingVariants() {
+        assertTrue(OdinManager.isPathfindingText("pathfinding"))
+        assertTrue(OdinManager.isPathfindingText("pathfind"))
+        assertTrue(OdinManager.isPathfindingText("autopath"))
+        assertTrue(OdinManager.isPathfindingText("path fnding"))
+        assertFalse(OdinManager.isPathfindingText("battle"))
+        assertFalse(OdinManager.isPathfindingText(""))
+    }
+
+    // ---------- computeMinimapChangedRatio ----------
+
+    @Test
+    fun computeMinimapChangedRatio_identicalArraysReturnsZero() {
+        val lum = intArrayOf(100, 150, 200, 50)
+        assertEquals(0f, OdinManager.computeMinimapChangedRatio(lum, lum), 0.001f)
+    }
+
+    @Test
+    fun computeMinimapChangedRatio_allChangedReturnsOne() {
+        val prev = intArrayOf(0, 0, 0, 0)
+        val cur = intArrayOf(100, 100, 100, 100)
+        assertEquals(1f, OdinManager.computeMinimapChangedRatio(prev, cur), 0.001f)
+    }
+
+    @Test
+    fun computeMinimapChangedRatio_emptyArraysReturnsZero() {
+        assertEquals(0f, OdinManager.computeMinimapChangedRatio(IntArray(0), IntArray(0)), 0.001f)
+    }
+
+    @Test
+    fun computeMinimapChangedRatio_partialChange() {
+        val prev = intArrayOf(0, 0, 0, 0)
+        val cur = intArrayOf(100, 0, 0, 0)
+        // 1 out of 4 changed = 0.25
+        assertEquals(0.25f, OdinManager.computeMinimapChangedRatio(prev, cur), 0.001f)
+    }
+
+    // ---------- evaluateArrivePoll ----------
+
+    @Test
+    fun evaluateArrivePoll_loadingOverridesAutoFightOn() {
+        // LOADING_OR_OFF_HUD harus mengalahkan autoFightOn
+        assertEquals(
+            OdinManager.Companion.ArrivePollOutcome.LOADING_OR_OFF_HUD,
+            OdinManager.evaluateArrivePoll(
+                autoFightOn = true,
+                hasHudHpBar = false,
+                isLoadingOrDark = true,
+                pathfindingVisible = false,
+                minimapChangedRatio = 0f
+            )
+        )
+    }
+
+    @Test
+    fun evaluateArrivePoll_minimapMovingPreventsIdle() {
+        // Ratio >= 0.14f harus MINIMAP_MOVING, bukan IDLE
+        assertEquals(
+            OdinManager.Companion.ArrivePollOutcome.MINIMAP_MOVING,
+            OdinManager.evaluateArrivePoll(
+                autoFightOn = false,
+                hasHudHpBar = true,
+                isLoadingOrDark = false,
+                pathfindingVisible = false,
+                minimapChangedRatio = 0.14f
+            )
+        )
+    }
+
+    @Test
+    fun evaluateArrivePoll_idleWhenLowRatio() {
+        // Diam dengan rasio rendah (0.02f) harus menghasilkan IDLE
+        assertEquals(
+            OdinManager.Companion.ArrivePollOutcome.IDLE,
+            OdinManager.evaluateArrivePoll(
+                autoFightOn = false,
+                hasHudHpBar = true,
+                isLoadingOrDark = false,
+                pathfindingVisible = false,
+                minimapChangedRatio = 0.02f
+            )
+        )
+    }
+
+    @Test
+    fun evaluateArrivePoll_autoFightOnWhenHudVisible() {
+        assertEquals(
+            OdinManager.Companion.ArrivePollOutcome.AUTO_FIGHT_ON,
+            OdinManager.evaluateArrivePoll(
+                autoFightOn = true,
+                hasHudHpBar = true,
+                isLoadingOrDark = false,
+                pathfindingVisible = false,
+                minimapChangedRatio = 0f
+            )
+        )
+    }
+
+    @Test
+    fun evaluateArrivePoll_pathfindingWhenVisible() {
+        assertEquals(
+            OdinManager.Companion.ArrivePollOutcome.PATHFINDING,
+            OdinManager.evaluateArrivePoll(
+                autoFightOn = false,
+                hasHudHpBar = true,
+                isLoadingOrDark = false,
+                pathfindingVisible = true,
+                minimapChangedRatio = 0f
+            )
+        )
+    }
 }

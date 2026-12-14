@@ -152,8 +152,8 @@ class OdinManager(
         private const val ARRIVE_MAX_WAIT_MS = 180_000L
         private const val ARRIVE_POLL_MS = 2500L
         internal const val ARRIVE_POLL_PATHFINDING_MS = 4000L
-        // 5 × 2.5s = 12.5 detik tanpa pathfinding, mencegah salah anggap tiba saat transisi loading map.
-        private const val ARRIVE_IDLE_STREAK = 5
+        // 8 × 2.5s = 20 detik di HUD nyata tanpa loading, tanpa pathfinding, dan tanpa pergerakan minimap.
+        internal const val ARRIVE_IDLE_STREAK = 8
 
         internal const val GO_BTN_YELLOW_RATIO = 0.30f
         private val REC_HEADER_CHECK_ROI = OcrRoiSpec(
@@ -179,6 +179,54 @@ class OdinManager(
          */
         internal fun nextArrivePollDelayMs(sawPathfinding: Boolean, idleStreak: Int): Long =
             if (sawPathfinding && idleStreak == 0) ARRIVE_POLL_PATHFINDING_MS else ARRIVE_POLL_MS
+
+        internal const val MINIMAP_PIXEL_DIFF_THRESH = 12
+        internal const val MINIMAP_MOVING_CHANGED_RATIO = 0.14f
+
+        internal enum class ArrivePollOutcome {
+            AUTO_FIGHT_ON, LOADING_OR_OFF_HUD, PATHFINDING, MINIMAP_MOVING, IDLE
+        }
+
+        /** Toleran terhadap OCR parsial/berkedip di atas latar 3D saat pathfinding. */
+        internal fun isPathfindingText(normText: String): Boolean =
+            "pathfind" in normText || "autopath" in normText || ("path" in normText && "fnding" in normText)
+
+        /**
+         * Rasio piksel minimap yang berubah luminansinya >= [pixelDiffThresh] antar dua poll.
+         * Terukur live: diam/bertarung ~0.019 (1.9%), berjalan/pathfinding ~0.53 (53%).
+         */
+        internal fun computeMinimapChangedRatio(
+            prevLum: IntArray,
+            curLum: IntArray,
+            pixelDiffThresh: Int = MINIMAP_PIXEL_DIFF_THRESH
+        ): Float {
+            val n = minOf(prevLum.size, curLum.size)
+            if (n == 0) return 0f
+            var changed = 0
+            for (i in 0 until n) {
+                if (kotlin.math.abs(prevLum[i] - curLum[i]) >= pixelDiffThresh) changed++
+            }
+            return changed.toFloat() / n
+        }
+
+        /**
+         * Keputusan per poll saat menunggu tiba di spot monster.
+         * Cek loading/non-HUD didahulukan agar layar transisi/portal tidak pernah salah dianggap
+         * sudah sampai atau memicu false-positive cyan auto-fight.
+         */
+        internal fun evaluateArrivePoll(
+            autoFightOn: Boolean,
+            hasHudHpBar: Boolean,
+            isLoadingOrDark: Boolean,
+            pathfindingVisible: Boolean,
+            minimapChangedRatio: Float
+        ): ArrivePollOutcome = when {
+            !hasHudHpBar || isLoadingOrDark -> ArrivePollOutcome.LOADING_OR_OFF_HUD
+            autoFightOn -> ArrivePollOutcome.AUTO_FIGHT_ON
+            pathfindingVisible -> ArrivePollOutcome.PATHFINDING
+            minimapChangedRatio >= MINIMAP_MOVING_CHANGED_RATIO -> ArrivePollOutcome.MINIMAP_MOVING
+            else -> ArrivePollOutcome.IDLE
+        }
 
         // Ambang stamina habis: aksi gardening ROX butuh minimal 10 stamina, jadi < 10
         // berarti stamina tidak cukup untuk berkebun dan bot bisa langsung membakar Odin.
@@ -529,6 +577,36 @@ class OdinManager(
         autoFightController.setAutoFight(wantOn)
     }
 
+    /** Sampel luminansi minimap kanan-atas (x:0.86..0.98, y:0.09..0.27, step 4) via 1x bulk getPixels(). */
+    private fun sampleMinimapLuminance(screen: Bitmap): IntArray {
+        val w = screen.width; val h = screen.height
+        if (w < 64 || h < 64) return IntArray(0)
+        val x0 = (w * 0.86f).toInt().coerceIn(0, w - 1)
+        val x1 = (w * 0.98f).toInt().coerceIn(x0 + 1, w)
+        val y0 = (h * 0.09f).toInt().coerceIn(0, h - 1)
+        val y1 = (h * 0.27f).toInt().coerceIn(y0 + 1, h)
+        val rw = x1 - x0; val rh = y1 - y0
+        val step = 4
+        val pixels = IntArray(rw * rh)
+        screen.getPixels(pixels, 0, rw, x0, y0, rw, rh)
+        val cols = (rw - 1) / step + 1
+        val rows = (rh - 1) / step + 1
+        val lum = IntArray(cols * rows)
+        var k = 0
+        var dy = 0
+        while (dy < rh) {
+            val rowOff = dy * rw
+            var dx = 0
+            while (dx < rw) {
+                val p = pixels[rowOff + dx]
+                lum[k++] = (((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)) / 3
+                dx += step
+            }
+            dy += step
+        }
+        return lum
+    }
+
     /**
      * Cek apakah teks "pathfinding" sedang muncul di area tengah-atas layar.
      * Crop dibatasi ke area sekitar ikon kompas pathfinding agar OCR cepat dan tidak false-positive.
@@ -537,14 +615,14 @@ class OdinManager(
         val ocr = ocrProvider() ?: return false
         val w = screen.width
         val h = screen.height
-        val x0 = (w * 0.28f).toInt().coerceIn(0, w - 1)
-        val y0 = (h * 0.18f).toInt().coerceIn(0, h - 1)
-        val cw = (w * 0.48f).toInt().coerceAtLeast(1).coerceAtMost(w - x0)
-        val ch = (h * 0.28f).toInt().coerceAtLeast(1).coerceAtMost(h - y0)
+        val x0 = (w * 0.24f).toInt().coerceIn(0, w - 1)
+        val y0 = (h * 0.14f).toInt().coerceIn(0, h - 1)
+        val cw = (w * 0.52f).toInt().coerceAtLeast(1).coerceAtMost(w - x0)
+        val ch = (h * 0.38f).toInt().coerceAtLeast(1).coerceAtMost(h - y0)
         val crop = Bitmap.createBitmap(screen, x0, y0, cw, ch)
         return try {
-            val res = ocr.processImage(crop, includeAllConfidenceScores = false)
-            norm(res.texts.joinToString(" ")).contains("pathfinding")
+            val res = ocr.processImage(crop, includeAllConfidenceScores = true)
+            isPathfindingText(norm(res.texts.joinToString(" ")))
         } catch (t: Throwable) {
             Log.w(TAG, "OCR pathfinding error: ${t.message}")
             false
@@ -564,15 +642,18 @@ class OdinManager(
         var sawPathfinding = false
         var idleStreak = 0
         var flyTapCount = 0
+        var prevMinimapLum: IntArray? = null
         while (System.currentTimeMillis() - startMs < ARRIVE_MAX_WAIT_MS) {
             delay(nextArrivePollDelayMs(sawPathfinding, idleStreak))
             val shot = captureRetry() ?: continue
             var done = false
             try {
-                // Jika auto-fight sudah nyala otomatis oleh game, berarti sudah tiba & bertarung.
-                if (autoFightCyanRatio(shot) >= AUTO_FIGHT_CYAN_RATIO) {
-                    Log.d(TAG, "auto-fight sudah aktif otomatis, lanjut burn")
-                    done = true
+                val hasHpBar = UiScreenGraph.hasHudHpBar(shot)
+                val isLoading = UiScreenGraph.isLoadingOrDarkScreen(shot)
+                if (!hasHpBar || isLoading) {
+                    idleStreak = 0
+                    prevMinimapLum = null
+                    Log.d(TAG, "loading/transisi map saat menuju spot monster -> reset idleStreak")
                 } else {
                     // Tangani popup Fly Wing susulan jika baru muncul setelah mulai jalan (dibatasi maks 2× per trip).
                     val flyTmpl = if (flyTapCount < MAX_FLY_WING_TAPS_PER_TRIP) getFlyWingTemplate() else null
@@ -587,15 +668,39 @@ class OdinManager(
                         tap(FLY_USE_X * w, FLY_USE_Y * h)
                         delay(D_TRANSPORT)
                         idleStreak = 0
-                    } else if (isPathfindingVisible(shot)) {
-                        sawPathfinding = true
-                        idleStreak = 0
-                        Log.d(TAG, "masih pathfinding ke spot monster...")
+                        prevMinimapLum = null
                     } else {
-                        idleStreak++
-                        Log.d(TAG, "pathfinding tidak terlihat ($idleStreak/$ARRIVE_IDLE_STREAK, saw=$sawPathfinding)")
-                        if (idleStreak >= ARRIVE_IDLE_STREAK) {
-                            done = true
+                        val autoOn = autoFightCyanRatio(shot) >= AUTO_FIGHT_CYAN_RATIO
+                        val curMinimap = sampleMinimapLuminance(shot)
+                        val mmRatio = prevMinimapLum?.let { computeMinimapChangedRatio(it, curMinimap) } ?: 0f
+                        prevMinimapLum = curMinimap
+                        val pathVisible = if (!autoOn) isPathfindingVisible(shot) else false
+                        when (evaluateArrivePoll(autoOn, hasHpBar, isLoading, pathVisible, mmRatio)) {
+                            ArrivePollOutcome.AUTO_FIGHT_ON -> {
+                                Log.d(TAG, "auto-fight sudah aktif otomatis, lanjut burn")
+                                done = true
+                            }
+                            ArrivePollOutcome.LOADING_OR_OFF_HUD -> {
+                                idleStreak = 0
+                                prevMinimapLum = null
+                            }
+                            ArrivePollOutcome.PATHFINDING -> {
+                                sawPathfinding = true
+                                idleStreak = 0
+                                Log.d(TAG, "masih pathfinding ke spot monster...")
+                            }
+                            ArrivePollOutcome.MINIMAP_MOVING -> {
+                                sawPathfinding = true
+                                idleStreak = 0
+                                Log.d(TAG, "minimap masih bergeser (ratio=${"%.2f".format(mmRatio)}) -> karakter masih berjalan")
+                            }
+                            ArrivePollOutcome.IDLE -> {
+                                idleStreak++
+                                Log.d(TAG, "pathfinding tidak terlihat ($idleStreak/$ARRIVE_IDLE_STREAK, saw=$sawPathfinding, mm=${"%.2f".format(mmRatio)})")
+                                if (idleStreak >= ARRIVE_IDLE_STREAK) {
+                                    done = true
+                                }
+                            }
                         }
                     }
                 }
