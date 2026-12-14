@@ -157,10 +157,10 @@ class EndlessTowerRunner(
         private const val MINIMAP_TAP_Y = 0.181f       // 130 / 720
         private const val MAP_CLOSE_X = 0.969f         // 1240 / 1280
         private const val MAP_CLOSE_Y = 0.118f         // 85 / 720
-        private const val FLOOR21_MAP_MERCHANT_X = 0.780f // 998 / 1280 (depan meja Louis / ceruk Selatan)
-        private const val FLOOR21_MAP_MERCHANT_Y = 0.500f // 360 / 720
-        private const val FLOOR21_MAP_EAST_X = 0.920f  // 1178 / 1280 (terverifikasi live pas di portal Timur)
-        private const val FLOOR21_MAP_EAST_Y = 0.444f  // 320 / 720
+        private const val FLOOR21_MAP_MERCHANT_X = 0.777f // 995 / 1280 (depan meja Louis / ceruk Selatan)
+        private const val FLOOR21_MAP_MERCHANT_Y = 0.505f // 364 / 720
+        private const val FLOOR21_MAP_EAST_X = 0.898f  // 1150 / 1280 (di dalam dinding Timur tepat di portal)
+        private const val FLOOR21_MAP_EAST_Y = 0.467f  // 336 / 720
         private const val BOSS_MAP_CENTER_X = 0.791f   // 1012 / 1280 (tengah arena Boss)
         private const val BOSS_MAP_CENTER_Y = 0.475f   // 342 / 720
         private val BOSS_MAP_QUADRANTS = arrayOf(
@@ -1146,7 +1146,7 @@ class EndlessTowerRunner(
         ensureAutoFightOff()
         // Gunakan Minimap Auto-Walk langsung ke depan meja Louis (ceruk Selatan) — mulus & kebal beda kecepatan/mount!
         Log.d(TAG, "Auto-walk Minimap ke NPC Louis ($FLOOR21_MAP_MERCHANT_X,$FLOOR21_MAP_MERCHANT_Y)")
-        autoWalkOnRegionMap(FLOOR21_MAP_MERCHANT_X, FLOOR21_MAP_MERCHANT_Y, walkWaitMs = 2800L)
+        autoWalkOnRegionMap(FLOOR21_MAP_MERCHANT_X, FLOOR21_MAP_MERCHANT_Y, walkWaitMs = 3200L)
 
         var storeOpen = false
         for (openTry in 1..2) {
@@ -1232,10 +1232,17 @@ class EndlessTowerRunner(
      */
     private suspend fun autoWalkOnRegionMap(targetXFrac: Float, targetYFrac: Float, walkWaitMs: Long = 2000L) {
         tap(MINIMAP_TAP_X, MINIMAP_TAP_Y)
-        delay(650)
+        delay(850)
         tap(targetXFrac, targetYFrac)
-        delay(400)
+        delay(650)
         tap(MAP_CLOSE_X, MAP_CLOSE_Y)
+        delay(600)
+        // Pastikan Region Map benar-benar tertutup sebelum melanjutkan OCR layar 3D
+        val checkHits = runOcrHits()
+        if (checkHits.any { norm(it.text).contains("mapinfo") }) {
+            tap(MAP_CLOSE_X, MAP_CLOSE_Y)
+            delay(500)
+        }
         delay(walkWaitMs)
     }
 
