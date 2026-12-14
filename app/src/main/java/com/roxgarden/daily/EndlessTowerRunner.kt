@@ -349,6 +349,24 @@ class EndlessTowerRunner(
             return bestY
         }
 
+        /** Cek apakah label stok Tower Key di Sundries Store sudah habis (`Remaining: 0`). */
+        internal fun isTowerKeyOutOfStock(texts: List<OcrTextHit>): Boolean {
+            return texts.any {
+                it.cxFrac in 0.60f..0.95f && it.cyFrac in 0.25f..0.42f &&
+                    Regex("""remaining\s*:?\s*0\b""", RegexOption.IGNORE_CASE).containsMatchIn(it.text)
+            }
+        }
+
+        /** Cari koordinat tap NPC Sundries Store (Vienna Lindra) lewat label overhead OCR. */
+        internal fun findSundriesNpcTapPoint(texts: List<OcrTextHit>): Pair<Float, Float>? {
+            val label = texts.firstOrNull {
+                it.cyFrac in 0.18f..0.62f &&
+                    (norm(it.text).contains("sundries") ||
+                        (norm(it.text).contains("store") && !norm(it.text).contains("diamond")))
+            } ?: return null
+            return label.cxFrac to (label.cyFrac + 0.11f).coerceAtMost(0.75f)
+        }
+
         /** Hitung berapa stack `Angeling's Blessing` (20 koin/stack) yang bisa dibeli. */
         internal fun computeAngelingStacks(blueCoins: Int, remainingStock: Int = ANGELING_MAX_STACK): Int {
             if (blueCoins < ANGELING_COIN_COST || remainingStock <= 0) return 0
@@ -937,18 +955,59 @@ class EndlessTowerRunner(
     private suspend fun buyTowerKeyFromSundries(): Boolean {
         // Tutup panel Floor Picker (X di 1240, 46)
         tap(0.969f, 0.064f)
-        delay(800)
-        // NPC Vienna Lindra (Sundries Store) berdiri tepat di kiri batu Endless Stone (450, 385)
-        tap(0.352f, 0.535f)
+        delay(900)
+
+        // Cari NPC Vienna Lindra (Sundries Store) lewat OCR agar kebal terhadap rotasi kamera!
+        val worldHits = runOcrHits()
+        val npcPt = findSundriesNpcTapPoint(worldHits)
+        if (npcPt != null) {
+            Log.d(TAG, "Tap NPC Sundries Store via OCR di (${npcPt.first},${npcPt.second})")
+            tap(npcPt.first, npcPt.second)
+        } else {
+            Log.w(TAG, "Label Sundries Store tidak terlihat di OCR -> fallback tap (0.352, 0.535)")
+            tap(0.352f, 0.535f)
+        }
         delay(1800)
-        tap(NPC_BTN_X, NPC_SUNDRIES_Y)
+
+        // Verifikasi dialog NPC terbuka lalu tap tombol "Sundries Store" di sisi kanan
+        val dialogHits = runOcrHits()
+        val sundriesBtn = dialogHits.firstOrNull {
+            it.cxFrac >= 0.72f && (norm(it.text).contains("sundries") || norm(it.text).contains("store"))
+        }
+        if (sundriesBtn != null) {
+            tap(sundriesBtn.cxFrac, sundriesBtn.cyFrac)
+        } else {
+            Log.w(TAG, "Dialog Sundries Store tidak terdeteksi — batal beli key")
+            hud("⚠ NPC Sundries Store tidak ketemu")
+            return false
+        }
         delay(1200)
+
+        // Verifikasi panel Store terbuka dan cek stok mingguan Tower Key
+        val storeHits = runOcrHits()
+        val hasTowerKey = storeHits.any { norm(it.text).contains("towerkey") }
+        if (!hasTowerKey) {
+            Log.w(TAG, "Panel Sundries Store tidak menampilkan Tower Key")
+            tap(STORE_CLOSE_X, STORE_CLOSE_Y)
+            delay(700)
+            return false
+        }
+        if (isTowerKeyOutOfStock(storeHits)) {
+            Log.w(TAG, "Stok mingguan Tower Key habis (Remaining: 0)")
+            hud("⚠ Stok mingguan Tower Key habis (0/3)")
+            tap(STORE_CLOSE_X, STORE_CLOSE_Y)
+            delay(700)
+            return false
+        }
+
+        // Beli 1 Tower Key (50.000 Zeny)
         tap(SUNDRIES_KEY_BUY_X, SUNDRIES_KEY_BUY_Y)
         delay(900)
         tap(MODAL_PURCHASE_X, MODAL_PURCHASE_Y)
-        delay(900)
+        delay(1000)
         tap(STORE_CLOSE_X, STORE_CLOSE_Y)
         delay(900)
+        Log.d(TAG, "Berhasil membeli 1 Tower Key dari Sundries Store")
         return true
     }
 

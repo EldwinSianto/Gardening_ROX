@@ -197,4 +197,27 @@ class EndlessTowerRunnerTest {
         )
         assertTrue(EndlessTowerRunner.isButterflyWingDialogVisible(bwModal))
     }
+
+    @Test
+    fun sundriesHelpers_locateNpcAndDetectOutOfStock() {
+        val worldHits = listOf(
+            OcrTextHit("Endless Tower", 0.41f, 0.40f),
+            OcrTextHit("Sundries Store", 0.53f, 0.43f)
+        )
+        val pt = EndlessTowerRunner.findSundriesNpcTapPoint(worldHits)
+        assertNotNull(pt)
+        assertEquals(0.53f, pt!!.first, 0.001f)
+        assertEquals(0.54f, pt.second, 0.001f)
+
+        assertTrue(
+            EndlessTowerRunner.isTowerKeyOutOfStock(
+                listOf(OcrTextHit("Tower Key Remaining: 0", 0.74f, 0.31f))
+            )
+        )
+        assertFalse(
+            EndlessTowerRunner.isTowerKeyOutOfStock(
+                listOf(OcrTextHit("Tower Key Remaining: 3", 0.74f, 0.31f))
+            )
+        )
+    }
 }
