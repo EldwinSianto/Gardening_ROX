@@ -455,6 +455,24 @@ class EndlessTowerRunner(
         }
 
         /**
+         * Urutan langkah patroli 4 kuadran arena Boss (dimulai dari tengah `(0,0)`):
+         *  - Langkah 0: ke NE (`+1, -1`)
+         *  - Langkah 1: ke Selatan (`+1, +1` -> SE)
+         *  - Langkah 2: ke Barat (`-1, +1` -> SW)
+         *  - Langkah 3: ke Utara (`-1, -1` -> NW)
+         *  - Langkah 4+: ulangi perimeter E -> S -> W -> N agar seluruh 4 kuadran tersapu rata.
+         */
+        internal fun portalPatrolStep(stepIdx: Int): Triple<Float, Float, Long> = when {
+            stepIdx == 0 -> Triple(0.09f, -0.14f, 1100L) // Tengah -> NE
+            else -> when ((stepIdx - 1) % 4) {
+                0 -> Triple(0.00f, 0.16f, 1600L)  // NE -> SE
+                1 -> Triple(-0.11f, 0.00f, 1600L) // SE -> SW
+                2 -> Triple(0.00f, -0.16f, 1600L) // SW -> NW
+                else -> Triple(0.11f, 0.00f, 1600L) // NW -> NE
+            }
+        }
+
+        /**
          * Hitung swipe joystick untuk melangkah dari kaki karakter `(CHAR_FEET_X, CHAR_FEET_Y)`
          * ke pusat portal. Return null bila sudah cukup dekat (tinggal berdiri diam 5 detik).
          */
@@ -736,18 +754,12 @@ class EndlessTowerRunner(
                                 delay(900)
                             }
                         } else {
-                            // Eksplorasi 4 kuadran arena (NW, SW, SE, NE) bila portal di luar layar / tidak teleport
+                            // Patroli perimeter 4 kuadran arena (NE -> SE -> SW -> NW -> NE)
                             portalWaitStreak = 0
-                            val quadrants = listOf(
-                                -0.09f to -0.14f, // NW
-                                -0.09f to 0.14f,  // SW
-                                0.09f to 0.14f,   // SE
-                                0.09f to -0.14f   // NE
-                            )
-                            val (qx, qy) = quadrants[portalSearchIdx % quadrants.size]
+                            val (qx, qy, dur) = portalPatrolStep(portalSearchIdx)
                             portalSearchIdx++
-                            Log.d(TAG, "Cari portal kuadran #$portalSearchIdx (dx=$qx, dy=$qy)")
-                            swipe(JOY_CX, JOY_CY, JOY_CX + qx, JOY_CY + qy, 1400L)
+                            Log.d(TAG, "Cari portal patrol #$portalSearchIdx (dx=$qx, dy=$qy, dur=${dur}ms)")
+                            swipe(JOY_CX, JOY_CY, JOY_CX + qx, JOY_CY + qy, dur)
                             delay(1000)
                         }
                     }

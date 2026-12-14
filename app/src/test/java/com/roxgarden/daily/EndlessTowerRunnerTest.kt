@@ -220,4 +220,19 @@ class EndlessTowerRunnerTest {
             )
         )
     }
+
+    @Test
+    fun portalPatrolStep_visitsAllFourQuadrantsAroundCenter() {
+        var x = 0f
+        var y = 0f
+        val visited = mutableSetOf<String>()
+        for (i in 0..4) {
+            val (dx, dy, _) = EndlessTowerRunner.portalPatrolStep(i)
+            x += dx
+            y += dy
+            val q = (if (x >= 0f) "E" else "W") + (if (y >= 0f) "S" else "N")
+            visited.add(q)
+        }
+        assertEquals(setOf("EN", "ES", "WS", "WN"), visited)
+    }
 }
