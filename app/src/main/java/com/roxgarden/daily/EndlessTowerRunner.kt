@@ -914,13 +914,35 @@ class EndlessTowerRunner(
         delay(3500)
 
         var hits = runOcrHits()
-        if (hits.any { norm(it.text).contains("formparty") || norm(it.text).contains("party") }) {
-            tap(PARTY_CONFIRM_X, PARTY_CONFIRM_Y)
-            delay(1200)
+        val hasPartyModal = hits.any {
+            it.cxFrac in 0.25f..0.78f && it.cyFrac in 0.28f..0.72f &&
+                (norm(it.text).contains("formparty") || norm(it.text).contains("party"))
+        }
+        if (hasPartyModal) {
+            Log.d(TAG, "Modal Form Party terdeteksi -> Confirm & tutup panel Party")
+            val confirmBtn = hits.firstOrNull { norm(it.text).contains("confirm") && it.cyFrac in 0.55f..0.75f }
+            tap(confirmBtn?.cxFrac ?: PARTY_CONFIRM_X, confirmBtn?.cyFrac ?: PARTY_CONFIRM_Y)
+            delay(1400)
             tap(PARTY_CLOSE_X, PARTY_CLOSE_Y)
-            delay(1000)
+            delay(1200)
+            // Jika menutup panel Party ikut menutup Floor Picker, buka ulang Endless Stone -> Enter
+            var afterPartyHits = runOcrHits()
+            if (afterPartyHits.none { norm(it.text).contains("pleaseselectstartingfloor") }) {
+                Log.d(TAG, "Floor Picker tertutup pasca Auto-Party -> buka ulang Endless Stone")
+                val stoneLabel = afterPartyHits.firstOrNull {
+                    norm(it.text).contains("endlesstower") && it.cyFrac in 0.18f..0.65f
+                }
+                if (stoneLabel != null) {
+                    tap(stoneLabel.cxFrac, (stoneLabel.cyFrac + 0.14f).coerceAtMost(0.75f))
+                } else {
+                    openCarnivalAndTapEndlessTower()
+                }
+                delay(1800)
+                tap(NPC_BTN_X, NPC_ENTER_Y)
+                delay(1200)
+            }
             tap(FLOOR_1_BTN_X, chosenFloorY)
-            delay(1500)
+            delay(3500)
             hits = runOcrHits()
         }
 
